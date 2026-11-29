@@ -88,6 +88,12 @@ fn generate_embedded_keys() {
         .or(json_lock)
         .unwrap_or(!openai_key.is_empty() || !openrouter_key.is_empty());
 
+    // Never embed keys from admin_keys.json when building an explicit unlocked/admin build.
+    if env_lock == Some(false) {
+        openai_key.clear();
+        openrouter_key.clear();
+    }
+
     let explicit_provider = env_non_empty("GOYA_DEFAULT_PROVIDER").or(json_default_provider);
     let default_provider = match explicit_provider.as_deref() {
         Some("openai") => "openai",
