@@ -268,12 +268,36 @@ impl Engine {
             }
 
             let audio_secs = raw_samples.len() as f32 / audio::TARGET_RATE as f32;
+            let peak = raw_samples.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             let trimmed = vad::trim_silence(&raw_samples);
             let trim_secs = trimmed.samples.len() as f32 / audio::TARGET_RATE as f32;
 
+            if raw_samples.is_empty() {
+                log::warn!("mic delivered 0 samples (callbacks={})", eng.recorder.callbacks());
+                let msg = if s.ui_lang == "en" {
+                    "No audio received — check microphone"
+                } else {
+                    "صدایی از میکروفون دریافت نشد — میکروفون را چک کنید"
+                };
+                eng.fail(msg);
+                return;
+            }
+
             if trimmed.voiced_secs < 0.08 || trimmed.samples.len() < (audio::TARGET_RATE as usize / 8) {
-                log::info!("too short / silence only (audio={audio_secs:.2}s voiced={:.2}s), ignoring", trimmed.voiced_secs);
-                eng.finish_idle();
+                log::info!(
+                    "too short / silence only (audio={audio_secs:.2}s peak={peak:.5} voiced={:.2}s), ignoring",
+                    trimmed.voiced_secs
+                );
+                if audio_secs >= 0.85 && peak < 0.0002 {
+                    let msg = if s.ui_lang == "en" {
+                        "Microphone is silent — check input device"
+                    } else {
+                        "میکروفون بی‌صداست — ورودی میکروفون را در تنظیمات چک کنید"
+                    };
+                    eng.fail(msg);
+                } else {
+                    eng.finish_idle();
+                }
                 return;
             }
 

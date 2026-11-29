@@ -1,10 +1,11 @@
 //! Microphone capture with cpal.
 //! - Optional always-on stream (zero start latency) with a 300 ms pre-roll so the first syllable isn't lost.
-//! - Downmix to mono f32 at device rate; resampled to 16 kHz on stop.
+//! - Smart multichannel downmix (selects highest-energy channel on stereo/array mics to avoid phase cancellation
+//!   and mono-in-stereo attenuation on Windows USB/headset mics); resampled to 16 kHz on stop.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ struct Shared {
     sample_rate: AtomicU32,
     open: AtomicBool,
     broken: AtomicBool,
+    callbacks: AtomicU64,
     device_name: Mutex<Option<String>>,
 }
 
@@ -46,22 +48,31 @@ pub fn list_devices() -> Vec<String> {
 }
 
 fn default_device_name() -> Option<String> {
-    cpal::default_host().default_input_device().and_then(|d| d.name().ok())
+    cpal::default_host()
+        .default_input_device()
+        .and_then(|d| d.name().ok())
 }
 
 impl Recorder {
     pub fn new() -> Self {
         let shared = Arc::new(Shared {
-            buf: Mutex::new(Buf { recording: false, samples: Vec::new(), preroll: VecDeque::new(), preroll_cap: 0 }),
+            buf: Mutex::new(Buf {
+                recording: false,
+                samples: Vec::new(),
+                preroll: VecDeque::new(),
+                preroll_cap: 0,
+            }),
             level: AtomicU32::new(0),
             sample_rate: AtomicU32::new(48_000),
             open: AtomicBool::new(false),
             broken: AtomicBool::new(false),
+            callbacks: AtomicU64::new(0),
             device_name: Mutex::new(None),
         });
         let (tx, rx) = channel::<Ctl>();
         let sh = shared.clone();
-        // cpal::Stream is !Send on some platforms, so it lives on its own thread.
+        // cpal::Stream is !Send on some platforms (and WASAPI uses thread-local COM),
+        // so it lives exclusively on its own dedicated thread.
         std::thread::Builder::new()
             .name("goya-audio".into())
             .spawn(move || {
@@ -69,8 +80,18 @@ impl Recorder {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         Ctl::Open(dev, reply) => {
+                            let target = dev.clone().or_else(default_device_name);
+                            let current = sh.device_name.lock().clone();
+                            let healthy = sh.open.load(Ordering::SeqCst)
+                                && !sh.broken.load(Ordering::SeqCst)
+                                && sh.callbacks.load(Ordering::Relaxed) > 0;
+                            if healthy && current.is_some() && current == target {
+                                let _ = reply.send(Ok(()));
+                                continue;
+                            }
                             stream = None;
                             sh.open.store(false, Ordering::SeqCst);
+                            sh.callbacks.store(0, Ordering::Relaxed);
                             match build_stream(&sh, dev.as_deref()) {
                                 Ok(s) => {
                                     stream = Some(s);
@@ -87,6 +108,8 @@ impl Recorder {
                         Ctl::Close => {
                             stream = None;
                             sh.open.store(false, Ordering::SeqCst);
+                            sh.callbacks.store(0, Ordering::Relaxed);
+                            sh.level.store(0, Ordering::Relaxed);
                             *sh.device_name.lock() = None;
                         }
                     }
@@ -94,24 +117,24 @@ impl Recorder {
                 drop(stream);
             })
             .expect("audio thread");
-        Self { shared, ctl: tx, wanted: Mutex::new(None) }
+        Self {
+            shared,
+            ctl: tx,
+            wanted: Mutex::new(None),
+        }
     }
 
     pub fn set_device(&self, dev: Option<String>) {
         *self.wanted.lock() = dev;
     }
 
-    /// Opens the stream if needed (or if the default device changed). Blocking, usually < 300 ms.
+    /// Opens the stream if needed (or if the default device changed / stalled).
     pub fn ensure_open(&self) -> Result<(), String> {
         let wanted = self.wanted.lock().clone();
-        let target = wanted.clone().or_else(default_device_name);
-        let current = self.shared.device_name.lock().clone();
-        let healthy = self.shared.open.load(Ordering::SeqCst) && !self.shared.broken.load(Ordering::SeqCst);
-        if healthy && current.is_some() && current == target {
-            return Ok(());
-        }
         let (tx, rx) = channel();
-        self.ctl.send(Ctl::Open(wanted, tx)).map_err(|e| e.to_string())?;
+        self.ctl
+            .send(Ctl::Open(wanted, tx))
+            .map_err(|e| e.to_string())?;
         rx.recv().map_err(|e| e.to_string())?
     }
 
@@ -134,7 +157,10 @@ impl Recorder {
         let (raw, sr) = {
             let mut b = self.shared.buf.lock();
             b.recording = false;
-            (std::mem::take(&mut b.samples), self.shared.sample_rate.load(Ordering::SeqCst))
+            (
+                std::mem::take(&mut b.samples),
+                self.shared.sample_rate.load(Ordering::SeqCst),
+            )
         };
         resample(&raw, sr, TARGET_RATE)
     }
@@ -149,6 +175,14 @@ impl Recorder {
         self.shared.buf.lock().recording
     }
 
+    pub fn is_open(&self) -> bool {
+        self.shared.open.load(Ordering::Relaxed)
+    }
+
+    pub fn callbacks(&self) -> u64 {
+        self.shared.callbacks.load(Ordering::Relaxed)
+    }
+
     /// Recent RMS level in 0..1 (already perceptually scaled).
     pub fn level(&self) -> f32 {
         f32::from_bits(self.shared.level.load(Ordering::Relaxed))
@@ -158,6 +192,25 @@ impl Recorder {
         let b = self.shared.buf.lock();
         b.samples.len() as f32 / self.shared.sample_rate.load(Ordering::SeqCst).max(1) as f32
     }
+}
+
+fn pick_input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    if let Ok(cfg) = device.default_input_config() {
+        return Ok(cfg);
+    }
+    // Fallback for Windows drivers that fail GetMixFormat or report unusual default configs
+    let mut configs = device
+        .supported_input_configs()
+        .map_err(|e| format!("supported_input_configs: {e}"))?;
+    let best = configs
+        .next()
+        .ok_or_else(|| "هیچ فرمت صوتی پشتیبانی‌شده‌ای برای میکروفون پیدا نشد".to_string())?;
+    let rate = best
+        .try_with_sample_rate(cpal::SampleRate(48_000))
+        .or_else(|| best.try_with_sample_rate(cpal::SampleRate(44_100)))
+        .or_else(|| best.try_with_sample_rate(cpal::SampleRate(16_000)))
+        .unwrap_or_else(|| best.with_max_sample_rate());
+    Ok(rate)
 }
 
 fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, String> {
@@ -172,9 +225,12 @@ fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, Str
     }
     .ok_or("هیچ میکروفونی پیدا نشد")?;
     let name = device.name().ok();
-    let cfg = device.default_input_config().map_err(|e| e.to_string())?;
-    let channels = cfg.channels() as usize;
+    let cfg = pick_input_config(&device)?;
+    let channels = (cfg.channels() as usize).max(1);
     let rate = cfg.sample_rate().0;
+    let format = cfg.sample_format();
+    log::info!("mic opening: {:?} rate={}Hz ch={} fmt={:?}", name, rate, channels, format);
+
     sh.sample_rate.store(rate, Ordering::SeqCst);
     {
         let mut b = sh.buf.lock();
@@ -182,7 +238,6 @@ fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, Str
         b.preroll.clear();
     }
     *sh.device_name.lock() = name;
-    let format = cfg.sample_format();
     let config: cpal::StreamConfig = cfg.into();
 
     let sh_err = sh.clone();
@@ -198,7 +253,28 @@ fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, Str
                 &config,
                 move |data: &[$t], _: &cpal::InputCallbackInfo| {
                     let conv = $conv;
-                    push_frames(&sh2, data.chunks(channels).map(|f| f.iter().map(|s| conv(*s)).sum::<f32>() / channels as f32));
+                    if channels == 1 {
+                        push_frames(&sh2, data.iter().map(|&s| conv(s)));
+                    } else {
+                        // Pick the channel with highest energy in this chunk so stereo/USB/array mics
+                        // with a silent or phase-inverted second channel never cancel out.
+                        let mut best_ch = 0usize;
+                        let mut best_e = -1.0f32;
+                        for ch in 0..channels {
+                            let e: f32 = data
+                                .chunks_exact(channels)
+                                .map(|f| {
+                                    let v = conv(f[ch]);
+                                    v * v
+                                })
+                                .sum();
+                            if e > best_e {
+                                best_e = e;
+                                best_ch = ch;
+                            }
+                        }
+                        push_frames(&sh2, data.chunks_exact(channels).map(|f| conv(f[best_ch])));
+                    }
                 },
                 err_fn,
                 None,
@@ -208,9 +284,12 @@ fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, Str
 
     let stream = match format {
         cpal::SampleFormat::F32 => build!(f32, |s: f32| s),
+        cpal::SampleFormat::F64 => build!(f64, |s: f64| s as f32),
         cpal::SampleFormat::I16 => build!(i16, |s: i16| s as f32 / 32768.0),
         cpal::SampleFormat::I32 => build!(i32, |s: i32| s as f32 / 2147483648.0),
         cpal::SampleFormat::U16 => build!(u16, |s: u16| (s as f32 - 32768.0) / 32768.0),
+        cpal::SampleFormat::I8 => build!(i8, |s: i8| s as f32 / 128.0),
+        cpal::SampleFormat::U8 => build!(u8, |s: u8| (s as f32 - 128.0) / 128.0),
         other => return Err(format!("unsupported sample format {other:?}")),
     }
     .map_err(|e| e.to_string())?;
@@ -219,6 +298,7 @@ fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, Str
 }
 
 fn push_frames(sh: &Shared, frames: impl Iterator<Item = f32>) {
+    sh.callbacks.fetch_add(1, Ordering::Relaxed);
     let mut b = sh.buf.lock();
     let mut sum = 0.0f32;
     let mut n = 0usize;
@@ -242,9 +322,9 @@ fn push_frames(sh: &Shared, frames: impl Iterator<Item = f32>) {
     drop(b);
     if n > 0 {
         let rms = (sum / n as f32).sqrt();
-        // map roughly -60..0 dB to 0..1
+        // map roughly -65..0 dB to 0..1
         let db = 20.0 * rms.max(1e-6).log10();
-        let lvl = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let lvl = ((db + 65.0) / 65.0).clamp(0.0, 1.0);
         sh.level.store(lvl.to_bits(), Ordering::Relaxed);
     }
 }
@@ -260,7 +340,9 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if ratio > 1.0 {
         for i in 0..out_len {
             let start = (i as f64 * ratio) as usize;
-            let end = (((i + 1) as f64 * ratio) as usize).min(input.len()).max(start + 1);
+            let end = (((i + 1) as f64 * ratio) as usize)
+                .min(input.len())
+                .max(start + 1);
             let slice = &input[start..end];
             out.push(slice.iter().sum::<f32>() / slice.len() as f32);
         }

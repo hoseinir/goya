@@ -58,6 +58,7 @@ export function App() {
     input: true,
   });
   const [mics, setMics] = useState<string[]>([]);
+  const [micLevel, setMicLevel] = useState<number>(0);
   const [capturing, setCapturing] = useState(false);
 
   // Keys
@@ -176,6 +177,15 @@ export function App() {
     }, 3000);
     return () => clearInterval(timer);
   }, [refreshAll, refreshPerms]);
+
+  useEffect(() => {
+    if (tab !== "general") return;
+    const tmr = setInterval(async () => {
+      const m = await invoke<{ level: number; open: boolean }>("get_mic_level").catch(() => null);
+      if (m) setMicLevel(m.open ? m.level : 0);
+    }, 120);
+    return () => clearInterval(tmr);
+  }, [tab]);
 
   // Apply theme & language direction to <html>
   const uiLang: UiLang = settings?.ui_lang === "en" ? "en" : "fa";
@@ -503,26 +513,68 @@ export function App() {
 
               <div className="card">
                 <div className="card-title">{s.shortcutCard}</div>
-                <div className="row">
-                  <div className="row-info">
-                    <div className="row-label">{s.shortcutKeyLabel}</div>
-                    <div className="row-desc">{s.shortcutKeyDesc}</div>
+                <div className="row" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                    <div className="row-info">
+                      <div className="row-label">{s.shortcutKeyLabel}</div>
+                      <div className="row-desc">{s.shortcutKeyDesc}</div>
+                    </div>
+                    <div className="flex-row">
+                      <button
+                        type="button"
+                        className={`kbd-btn ${capturing ? "capturing" : ""}`}
+                        onKeyDown={(e) => {
+                          if (capturing) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }
+                        }}
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          if (capturing) {
+                            setCapturing(false);
+                            invoke("cancel_shortcut_capture");
+                          } else {
+                            setCapturing(true);
+                            invoke("start_shortcut_capture");
+                          }
+                        }}
+                      >
+                        {capturing ? s.shortcutCapturing : formatShortcut(settings.shortcut, uiLang, status.platform)}
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex-row">
-                    <button
-                      className={`kbd-btn ${capturing ? "capturing" : ""}`}
-                      onClick={() => {
-                        if (capturing) {
-                          setCapturing(false);
-                          invoke("cancel_shortcut_capture");
-                        } else {
-                          setCapturing(true);
-                          invoke("start_shortcut_capture");
-                        }
-                      }}
-                    >
-                      {capturing ? s.shortcutCapturing : formatShortcut(settings.shortcut, uiLang, status.platform)}
-                    </button>
+                  <div className="flex-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        [["AltGr"], isWin ? (uiLang === "en" ? "Right Alt" : "Alt راست") : (uiLang === "en" ? "Right Option" : "Option راست")],
+                        [["ControlRight"], isWin ? (uiLang === "en" ? "Right Ctrl" : "Ctrl راست") : (uiLang === "en" ? "Right Ctrl" : "Control راست")],
+                        [["F8"], "F8"],
+                        [["BackQuote"], "` (~)"],
+                        [["Mouse3"], uiLang === "en" ? "Middle Mouse" : "کلیک وسط موس"],
+                        [["Mouse4"], uiLang === "en" ? "Mouse Back" : "دکمه Back موس"],
+                      ] as [string[], string][]
+                    ).map(([combo, label]) => {
+                      const active =
+                        settings.shortcut.length === combo.length &&
+                        settings.shortcut.every((k, i) => k === combo[i]);
+                      return (
+                        <button
+                          key={combo.join("+")}
+                          type="button"
+                          className={`btn btn-sm ${active ? "btn-primary" : ""}`}
+                          onClick={() => {
+                            if (capturing) {
+                              setCapturing(false);
+                              invoke("cancel_shortcut_capture");
+                            }
+                            update({ shortcut: combo });
+                          }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -557,21 +609,45 @@ export function App() {
 
               <div className="card">
                 <div className="card-title">{s.micCard}</div>
-                <div className="row">
-                  <div className="row-info">
-                    <div className="row-label">{s.micDevice}</div>
+                <div className="row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                    <div className="row-info">
+                      <div className="row-label">{s.micDevice}</div>
+                    </div>
+                    <div className="flex-row">
+                      <select
+                        value={settings.mic_device || ""}
+                        onChange={(e) => update({ mic_device: e.target.value || null })}
+                      >
+                        <option value="">{s.micDefault}</option>
+                        {mics.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={async () => {
+                          const list = await invoke<string[]>("list_microphones").catch(() => []);
+                          setMics(list);
+                        }}
+                      >
+                        {s.refresh}
+                      </button>
+                    </div>
                   </div>
-                  <select
-                    value={settings.mic_device || ""}
-                    onChange={(e) => update({ mic_device: e.target.value || null })}
-                  >
-                    <option value="">{s.micDefault}</option>
-                    {mics.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="progress-track" style={{ marginTop: 0, height: 5 }} title="Live microphone input level">
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: `${Math.min(100, Math.round(micLevel * 100))}%`,
+                        background: micLevel > 0.08 ? "var(--green)" : "var(--accent)",
+                        transition: "width 90ms linear",
+                      }}
+                    />
+                  </div>
                 </div>
 
                 <div className="row">

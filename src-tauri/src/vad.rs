@@ -24,12 +24,12 @@ pub fn trim_silence(samples: &[f32]) -> Trimmed {
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let floor = sorted[sorted.len() / 10];
     let p95 = sorted[(sorted.len() * 95) / 100];
-    // Only reject truly dead/muted audio
-    if p95 < -62.0 {
+    // Only reject truly dead/muted audio (generous -76 dB floor for quiet Windows mics)
+    if p95 < -76.0 {
         return Trimmed { samples: Vec::new(), voiced_secs: 0.0 };
     }
-    // Gentle threshold so quiet sentence endings are never clipped
-    let thr = (floor + 6.0).clamp(-58.0, -40.0).min(p95 - 8.0);
+    // Gentle threshold so quiet mics and soft sentence endings are never clipped
+    let thr = (floor + 5.0).clamp(-70.0, -40.0).min(p95 - 6.0);
     let voiced: Vec<bool> = db.iter().map(|d| *d > thr).collect();
     let voiced_count = voiced.iter().filter(|v| **v).count();
     let first = voiced.iter().position(|v| *v);
@@ -45,14 +45,17 @@ pub fn trim_silence(samples: &[f32]) -> Trimmed {
                 voiced_secs: voiced_count as f32 * 0.02,
             }
         }
-        _ => Trimmed { samples: Vec::new(), voiced_secs: 0.0 },
+        _ => Trimmed {
+            samples: samples.to_vec(),
+            voiced_secs: samples.len() as f32 / TARGET_RATE as f32,
+        },
     }
 }
 
 fn to_i16(samples: &[f32]) -> Vec<i32> {
-    // light peak normalisation helps quiet microphones
+    // peak normalisation helps quiet laptop/headset microphones on Windows
     let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-    let gain = if peak > 0.0 && peak < 0.5 { (0.7 / peak).min(8.0) } else { 1.0 };
+    let gain = if peak > 0.0 && peak < 0.5 { (0.7 / peak).min(16.0) } else { 1.0 };
     samples
         .iter()
         .map(|s| ((s * gain).clamp(-1.0, 1.0) * 32767.0) as i32)

@@ -120,6 +120,15 @@ async fn list_microphones() -> Vec<String> {
 }
 
 #[tauri::command]
+fn get_mic_level(st: State<AppState>) -> serde_json::Value {
+    serde_json::json!({
+        "level": st.engine.recorder.level(),
+        "open": st.engine.recorder.is_open(),
+        "callbacks": st.engine.recorder.callbacks(),
+    })
+}
+
+#[tauri::command]
 fn start_shortcut_capture(app: AppHandle) {
     hotkey::start_capture(move |combo| {
         let _ = app.emit("shortcut-captured", combo);
@@ -508,6 +517,7 @@ pub fn run() {
             get_api_key_previews,
             set_api_key,
             list_microphones,
+            get_mic_level,
             start_shortcut_capture,
             cancel_shortcut_capture,
             list_models,
