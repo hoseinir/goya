@@ -204,6 +204,16 @@ pub fn hide(app: &AppHandle) {
             }
         }
         if let Some(win) = app_clone.get_webview_window("pill") {
+            #[cfg(target_os = "windows")]
+            {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                if let Ok(raw) = win.hwnd() {
+                    unsafe {
+                        ShowWindow(raw.0 as HWND, SW_HIDE);
+                    }
+                }
+            }
             let _ = win.hide();
         }
     });

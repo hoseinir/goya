@@ -187,7 +187,7 @@ fn handle(name: String, down: bool, mouse_pos: Option<(f64, f64)>) -> bool {
             send(&s, HotkeyEvent::Down);
             return !is_modifier(&name);
         }
-        if s.active && !in_combo && s.combo.iter().all(|k| is_modifier(k)) {
+        if s.active && !in_combo && s.combo.iter().all(|k| is_modifier(k)) && !is_modifier(&name) {
             send(&s, HotkeyEvent::Interrupt);
         }
         false
@@ -519,6 +519,11 @@ mod platform {
             };
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
             if kb.dwExtraInfo == GOYA_MAGIC {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
+            // On Persian / international Windows layouts, pressing Right Alt (AltGr) synthesizes
+            // a fake Left Control event with scanCode 0x21D. Ignore it so AltGr works as a clean single key.
+            if kb.vkCode == 0xA2 && (kb.scanCode & 0x200) != 0 {
                 return CallNextHookEx(null_mut(), code, wparam, lparam);
             }
             if let Some(name) = vk_to_name(kb.vkCode, kb.scanCode, kb.flags) {

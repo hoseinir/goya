@@ -61,6 +61,7 @@ pub struct Engine {
     toggle_latched: AtomicBool,
     job_seq: AtomicU64,
     cancelled_seq: AtomicU64,
+    pill_seq: AtomicU64,
     /// Last recorded trimmed 16kHz audio so the user can re-run it on the Compare page.
     pub last_audio: Mutex<Option<Vec<f32>>>,
     pub download_cancel: Arc<AtomicBool>,
@@ -87,6 +88,7 @@ impl Engine {
             toggle_latched: AtomicBool::new(false),
             job_seq: AtomicU64::new(0),
             cancelled_seq: AtomicU64::new(0),
+            pill_seq: AtomicU64::new(0),
             last_audio: Mutex::new(None),
             download_cancel: Arc::new(AtomicBool::new(false)),
         })
@@ -191,6 +193,7 @@ impl Engine {
         if s.sounds {
             sounds::play(Sound::Start);
         }
+        self.pill_seq.fetch_add(1, Ordering::SeqCst);
         self.set_tray_recording(true);
         overlay::emit_state(&self.app, "recording", None);
         overlay::show(&self.app);
@@ -445,9 +448,11 @@ impl Engine {
             // Show brief checkmark on pill, then hide
             *eng.phase.lock() = Phase::Idle;
             hotkey::set_busy(false);
+            let pseq = eng.pill_seq.fetch_add(1, Ordering::SeqCst) + 1;
             overlay::emit_state(&eng.app, "done", Some(&format!("{:.1}s", total_ms as f32 / 1000.0)));
             tokio::time::sleep(Duration::from_millis(650)).await;
-            if *eng.phase.lock() == Phase::Idle {
+            if eng.pill_seq.load(Ordering::SeqCst) == pseq && *eng.phase.lock() == Phase::Idle {
+                overlay::emit_state(&eng.app, "idle", None);
                 overlay::hide(&eng.app);
             }
         });
@@ -458,6 +463,7 @@ impl Engine {
     }
 
     fn finish_idle(&self) {
+        self.pill_seq.fetch_add(1, Ordering::SeqCst);
         *self.phase.lock() = Phase::Idle;
         hotkey::set_busy(false);
         self.set_tray_recording(false);
@@ -465,7 +471,7 @@ impl Engine {
         overlay::hide(&self.app);
     }
 
-    fn fail(&self, msg: &str) {
+    fn fail(self: &Arc<Self>, msg: &str) {
         log::error!("dictation error: {msg}");
         *self.phase.lock() = Phase::Idle;
         hotkey::set_busy(false);
@@ -476,13 +482,17 @@ impl Engine {
         self.show_pill_error(msg);
     }
 
-    fn show_pill_error(&self, msg: &str) {
+    fn show_pill_error(self: &Arc<Self>, msg: &str) {
+        let pseq = self.pill_seq.fetch_add(1, Ordering::SeqCst) + 1;
         overlay::emit_state(&self.app, "error", Some(msg));
         overlay::show(&self.app);
-        let app = self.app.clone();
+        let eng = self.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(2600)).await;
-            overlay::hide(&app);
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            if eng.pill_seq.load(Ordering::SeqCst) == pseq && *eng.phase.lock() == Phase::Idle {
+                overlay::emit_state(&eng.app, "idle", None);
+                overlay::hide(&eng.app);
+            }
         });
     }
 

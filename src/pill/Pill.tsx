@@ -55,6 +55,14 @@ export function Pill() {
     document.documentElement.lang = lang;
   }, [theme, lang]);
 
+  // Safety auto-dismiss so error/done pills can never remain stuck on screen
+  useEffect(() => {
+    if (mode !== "error" && mode !== "done") return;
+    const ms = mode === "error" ? 2800 : 1200;
+    const tmr = setTimeout(() => setMode("idle"), ms);
+    return () => clearTimeout(tmr);
+  }, [mode, detail]);
+
   const fmtTime = (s: number) => {
     const m = Math.floor(s / 60);
     const r = Math.floor(s % 60);

@@ -64,7 +64,7 @@ impl Default for Settings {
         let cleanup_prov = if def_prov == "openrouter" { "openrouter" } else { "openai" };
         Self {
             shortcut: vec!["AltGr".into()],
-            mode: "hybrid".into(),
+            mode: "ptt".into(),
             provider: def_prov,
             openai_model: "gpt-4o-mini-transcribe".into(),
             openrouter_model: "google/gemini-2.5-flash".into(),

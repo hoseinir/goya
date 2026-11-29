@@ -30,6 +30,7 @@ struct Shared {
 
 enum Ctl {
     Open(Option<String>, Sender<Result<(), String>>),
+    ListDevices(Sender<Vec<String>>),
     Close,
 }
 
@@ -40,7 +41,7 @@ pub struct Recorder {
     wanted: Mutex<Option<String>>,
 }
 
-pub fn list_devices() -> Vec<String> {
+fn list_devices_on_audio_thread() -> Vec<String> {
     let host = cpal::default_host();
     host.input_devices()
         .map(|it| it.filter_map(|d| d.name().ok()).collect())
@@ -105,6 +106,11 @@ impl Recorder {
                                 }
                             }
                         }
+                        Ctl::ListDevices(reply) => {
+                            let list = std::panic::catch_unwind(list_devices_on_audio_thread)
+                                .unwrap_or_default();
+                            let _ = reply.send(list);
+                        }
                         Ctl::Close => {
                             stream = None;
                             sh.open.store(false, Ordering::SeqCst);
@@ -126,6 +132,15 @@ impl Recorder {
 
     pub fn set_device(&self, dev: Option<String>) {
         *self.wanted.lock() = dev;
+    }
+
+    /// Enumerates input devices on the dedicated audio thread (keeps WASAPI COM single-apartment & hot-plug safe).
+    pub fn list_devices(&self) -> Vec<String> {
+        let (tx, rx) = channel();
+        if self.ctl.send(Ctl::ListDevices(tx)).is_err() {
+            return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
     }
 
     /// Opens the stream if needed (or if the default device changed / stalled).

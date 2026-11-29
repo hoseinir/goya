@@ -110,13 +110,27 @@ fn set_api_key(provider: String, key: String) -> Result<Option<String>, String> 
 }
 
 #[tauri::command]
-async fn list_microphones() -> Vec<String> {
-    // Run cpal/WASAPI enumeration off the WebView2 STA main thread on Windows
-    tokio::task::spawn_blocking(|| {
-        std::panic::catch_unwind(audio::list_devices).unwrap_or_default()
+async fn list_microphones(st: State<'_, AppState>) -> Result<Vec<String>, String> {
+    // Run on the dedicated permanent audio thread so WASAPI COM stays on one STA apartment and detects hot-plugged mics
+    let rec = st.engine.recorder.clone();
+    tokio::task::spawn_blocking(move || rec.list_devices())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ensure_mic_open(st: State<'_, AppState>) -> Result<bool, String> {
+    let s = st.engine.settings.get();
+    if !s.mic_always_on {
+        return Ok(false);
+    }
+    let rec = st.engine.recorder.clone();
+    tokio::task::spawn_blocking(move || {
+        rec.set_device(s.mic_device);
+        rec.ensure_open().is_ok()
     })
     .await
-    .unwrap_or_default()
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -517,6 +531,7 @@ pub fn run() {
             get_api_key_previews,
             set_api_key,
             list_microphones,
+            ensure_mic_open,
             get_mic_level,
             start_shortcut_capture,
             cancel_shortcut_capture,

@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -44,6 +44,72 @@ function Switch({ on, onChange }: { on: boolean; onChange: (v: boolean) => void 
   return <button type="button" className={`switch ${on ? "on" : ""}`} onClick={() => onChange(!on)} />;
 }
 
+const MODIFIER_NAMES = new Set([
+  "ShiftLeft",
+  "ShiftRight",
+  "ControlLeft",
+  "ControlRight",
+  "Alt",
+  "AltGr",
+  "MetaLeft",
+  "MetaRight",
+  "Function",
+  "CapsLock",
+]);
+
+function domCodeToKeyName(code: string): string | null {
+  const map: Record<string, string> = {
+    AltLeft: "Alt",
+    AltRight: "AltGr",
+    ControlLeft: "ControlLeft",
+    ControlRight: "ControlRight",
+    ShiftLeft: "ShiftLeft",
+    ShiftRight: "ShiftRight",
+    MetaLeft: "MetaLeft",
+    MetaRight: "MetaRight",
+    CapsLock: "CapsLock",
+    Space: "Space",
+    Enter: "Return",
+    NumpadEnter: "KpReturn",
+    Tab: "Tab",
+    Escape: "Escape",
+    Backspace: "Backspace",
+    Backquote: "BackQuote",
+    Minus: "Minus",
+    Equal: "Equal",
+    BracketLeft: "LeftBracket",
+    BracketRight: "RightBracket",
+    Backslash: "BackSlash",
+    Semicolon: "SemiColon",
+    Quote: "Quote",
+    Comma: "Comma",
+    Period: "Dot",
+    Slash: "Slash",
+    IntlBackslash: "IntlBackslash",
+    Insert: "Insert",
+    Delete: "Delete",
+    Home: "Home",
+    End: "End",
+    PageUp: "PageUp",
+    PageDown: "PageDown",
+    ArrowUp: "UpArrow",
+    ArrowDown: "DownArrow",
+    ArrowLeft: "LeftArrow",
+    ArrowRight: "RightArrow",
+    Pause: "Pause",
+    ScrollLock: "ScrollLock",
+    PrintScreen: "PrintScreen",
+    NumLock: "NumLock",
+    ContextMenu: "Apps",
+  };
+  if (map[code]) return map[code];
+  if (/^Key[A-Z]$/.test(code)) return code;
+  if (/^Digit[0-9]$/.test(code)) return "Num" + code.slice(5);
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+  if (/^Numpad[0-9]$/.test(code)) return "Kp" + code.slice(6);
+  return null;
+}
+
 export function App() {
   const [tab, setTab] = useState<Tab>("general");
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -60,6 +126,10 @@ export function App() {
   const [mics, setMics] = useState<string[]>([]);
   const [micLevel, setMicLevel] = useState<number>(0);
   const [capturing, setCapturing] = useState(false);
+  const settingsRef = useRef<Settings | null>(null);
+  const platformRef = useRef<string>("macos");
+  settingsRef.current = settings;
+  platformRef.current = status.platform;
 
   // Keys
   const [keyPreviews, setKeyPreviews] = useState<KeyPreviews>({
@@ -169,10 +239,22 @@ export function App() {
   useEffect(() => {
     refreshAll();
     const timer = setInterval(async () => {
-      const st = await invoke<any>("get_status").catch(() => null);
+      const [st, list] = await Promise.all([
+        invoke<any>("get_status").catch(() => null),
+        invoke<string[]>("list_microphones").catch(() => null),
+      ]);
       if (st) {
         setStatus(st);
         refreshPerms(st.platform);
+      }
+      if (list) {
+        setMics(list);
+        if (list.length > 0 && settingsRef.current?.mic_always_on) {
+          const lvl = await invoke<{ open: boolean; callbacks: number }>("get_mic_level").catch(() => null);
+          if (lvl && (!lvl.open || lvl.callbacks === 0)) {
+            invoke("ensure_mic_open").catch(() => {});
+          }
+        }
       }
     }, 3000);
     return () => clearInterval(timer);
@@ -198,10 +280,24 @@ export function App() {
     document.documentElement.lang = uiLang;
   }, [theme, uiLang, status.platform]);
 
+  const update = useCallback(async (patch: Partial<Settings>) => {
+    const cur = settingsRef.current;
+    if (!cur) return;
+    const next = { ...cur, ...patch };
+    settingsRef.current = next;
+    setSettings(next);
+    try {
+      await invoke("save_settings", { settings: next });
+    } catch (e) {
+      console.error("save_settings failed:", e);
+    }
+  }, []);
+
+  // Register global Tauri listeners ONCE so shortcut capture events are never dropped mid-render
   useEffect(() => {
     const u1 = listen<string[]>("shortcut-captured", (e) => {
       setCapturing(false);
-      if (e.payload.length > 0 && settings) {
+      if (e.payload && e.payload.length > 0) {
         update({ shortcut: e.payload });
       }
     });
@@ -215,7 +311,7 @@ export function App() {
         setDlState({ id: p.id, pct: p.pct || 0, downloaded: p.downloaded || 0, total: p.total || 0 });
       } else if (p.status === "done") {
         setDlState({ id: null, pct: 0, downloaded: 0, total: 0 });
-        invoke<LocalModel[]>("list_local_models").then(setLocalModels);
+        invoke<LocalModel[]>("list_local_models").then(setLocalModels).catch(() => {});
       } else if (p.status === "error") {
         setDlState({ id: null, pct: 0, downloaded: 0, total: 0, error: p.error });
       } else {
@@ -223,7 +319,7 @@ export function App() {
       }
     });
     const u4 = listen("perms-changed", () => {
-      refreshPerms(status.platform);
+      refreshPerms(platformRef.current);
     });
     return () => {
       u1.then((f) => f());
@@ -231,14 +327,41 @@ export function App() {
       u3.then((f) => f());
       u4.then((f) => f());
     };
-  }, [settings, refreshPerms, status.platform]);
+  }, [refreshPerms, update]);
 
-  const update = async (patch: Partial<Settings>) => {
-    if (!settings) return;
-    const next = { ...settings, ...patch };
-    setSettings(next);
-    await invoke("save_settings", { settings: next });
-  };
+  // Direct DOM keyboard capture fallback while capturing (guarantees any single key or combo can be selected even if OS hook doesn't swallow it)
+  useEffect(() => {
+    if (!capturing) return;
+    const held: string[] = [];
+    const onDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const name = domCodeToKeyName(e.code);
+      if (!name) return;
+      if (name === "Escape" && held.length === 0) {
+        setCapturing(false);
+        invoke("cancel_shortcut_capture").catch(() => {});
+        return;
+      }
+      if (!held.includes(name)) held.push(name);
+    };
+    const onUp = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (held.length === 0) return;
+      const combo = [...held].sort((a, b) => (MODIFIER_NAMES.has(a) ? 0 : 1) - (MODIFIER_NAMES.has(b) ? 0 : 1));
+      held.length = 0;
+      setCapturing(false);
+      invoke("cancel_shortcut_capture").catch(() => {});
+      update({ shortcut: combo });
+    };
+    window.addEventListener("keydown", onDown, true);
+    window.addEventListener("keyup", onUp, true);
+    return () => {
+      window.removeEventListener("keydown", onDown, true);
+      window.removeEventListener("keyup", onUp, true);
+    };
+  }, [capturing, update]);
 
   if (!settings) {
     return (
