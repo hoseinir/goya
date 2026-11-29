@@ -7,6 +7,15 @@
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      window.addEventListener("error", function (e) {
+        var r = document.getElementById("root");
+        if (r && !r.children.length) {
+          r.style.cssText = "padding:20px;background:#161822;color:#f87171;font-family:monospace;font-size:12px;direction:ltr;height:100vh;";
+          r.textContent = "JS Error: " + (e.message || e.error || "unknown");
+        }
+      });
+    </script>
     <script type="module" src="/src/settings/main.tsx"></script>
   </body>
 </html>

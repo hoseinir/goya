@@ -12,6 +12,7 @@
         "visible": false,
         "transparent": false,
         "decorations": true,
+        "backgroundColor": "#161822",
         "center": true
       },
       {

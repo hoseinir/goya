@@ -110,8 +110,13 @@ fn set_api_key(provider: String, key: String) -> Result<Option<String>, String> 
 }
 
 #[tauri::command]
-fn list_microphones() -> Vec<String> {
-    audio::list_devices()
+async fn list_microphones() -> Vec<String> {
+    // Run cpal/WASAPI enumeration off the WebView2 STA main thread on Windows
+    tokio::task::spawn_blocking(|| {
+        std::panic::catch_unwind(audio::list_devices).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -205,19 +210,30 @@ fn has_last_audio(st: State<AppState>) -> bool {
 }
 
 #[tauri::command]
-fn compare_start_record(st: State<AppState>) -> Result<(), String> {
+async fn compare_start_record(st: State<'_, AppState>) -> Result<(), String> {
     let s = st.engine.settings.get();
-    st.engine.recorder.set_device(s.mic_device);
-    st.engine.recorder.start()
+    let rec = st.engine.recorder.clone();
+    tokio::task::spawn_blocking(move || {
+        rec.set_device(s.mic_device);
+        rec.start()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn compare_stop_record(st: State<AppState>) -> Result<f32, String> {
-    let samples = st.engine.recorder.stop();
+async fn compare_stop_record(st: State<'_, AppState>) -> Result<f32, String> {
     let s = st.engine.settings.get();
-    if !s.mic_always_on {
-        st.engine.recorder.close();
-    }
+    let rec = st.engine.recorder.clone();
+    let samples = tokio::task::spawn_blocking(move || {
+        let samples = rec.stop();
+        if !s.mic_always_on {
+            rec.close();
+        }
+        samples
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let trimmed = vad::trim_silence(&samples);
     if trimmed.samples.len() < (audio::TARGET_RATE as usize / 5) {
         return Err("صدایی ضبط نشد".into());
@@ -413,6 +429,10 @@ pub fn run() {
                 recorder,
             );
 
+            // Manage AppState BEFORE starting hooks, tray, or showing any window so WebView2
+            // invoke("get_settings") can never race ahead of state registration on Windows.
+            app.manage(AppState { engine: engine.clone() });
+
             let (tx, rx) = channel();
             hotkey::start(tx);
             engine.spawn_hotkey_loop(rx);
@@ -480,7 +500,6 @@ pub fn run() {
                 }
             }
 
-            app.manage(AppState { engine });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

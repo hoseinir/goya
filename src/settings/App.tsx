@@ -126,26 +126,43 @@ export function App() {
     }
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    const [s, st, kp, m, lm, lb, h, ha] = await Promise.all([
-      invoke<Settings>("get_settings"),
-      invoke<any>("get_status"),
-      invoke<any>("get_api_key_previews"),
-      invoke<string[]>("list_microphones"),
-      invoke<LocalModel[]>("list_local_models"),
-      invoke<any>("local_engine_status"),
-      invoke<HistoryEntry[]>("get_history"),
-      invoke<boolean>("has_last_audio"),
-    ]);
-    setSettings(s);
-    setStatus(st);
-    setKeyPreviews(kp);
-    setMics(m);
-    setLocalModels(lm);
-    setLocalBin(lb);
-    setHistory(h);
-    setHasAudio(ha);
-    refreshPerms(st.platform);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const refreshAll = useCallback(async (attempt = 0) => {
+    try {
+      const s = await invoke<Settings>("get_settings");
+      const [st, kp, m, lm, lb, h, ha] = await Promise.all([
+        invoke<any>("get_status").catch(() => ({ hotkey_running: false, active_route: null, platform: "windows" })),
+        invoke<KeyPreviews>("get_api_key_previews").catch(() => ({
+          locked: false,
+          openai: null,
+          openrouter: null,
+          openai_configured: false,
+          openrouter_configured: false,
+        })),
+        invoke<string[]>("list_microphones").catch(() => []),
+        invoke<LocalModel[]>("list_local_models").catch(() => []),
+        invoke<any>("local_engine_status").catch(() => ({ has_binary: false, binary_path: null })),
+        invoke<HistoryEntry[]>("get_history").catch(() => []),
+        invoke<boolean>("has_last_audio").catch(() => false),
+      ]);
+      setLoadError(null);
+      setSettings(s);
+      setStatus(st);
+      setKeyPreviews(kp);
+      setMics(m);
+      setLocalModels(lm);
+      setLocalBin(lb);
+      setHistory(h);
+      setHasAudio(ha);
+      refreshPerms(st.platform);
+    } catch (e: any) {
+      if (attempt < 10) {
+        setTimeout(() => refreshAll(attempt + 1), 250);
+      } else {
+        setLoadError(String(e));
+      }
+    }
   }, [refreshPerms]);
 
   useEffect(() => {
@@ -213,7 +230,37 @@ export function App() {
     await invoke("save_settings", { settings: next });
   };
 
-  if (!settings) return null;
+  if (!settings) {
+    return (
+      <div
+        style={{
+          width: "100%",
+          height: "100%",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 12,
+          background: "#161822",
+          color: "#f3f5fa",
+          padding: 24,
+          textAlign: "center",
+        }}
+      >
+        <div style={{ fontSize: 16, fontWeight: 700 }}>گویا</div>
+        {loadError ? (
+          <>
+            <div style={{ fontSize: 12.5, color: "#f87171", direction: "ltr", maxWidth: 480 }}>{loadError}</div>
+            <button className="btn btn-primary btn-sm" onClick={() => refreshAll(0)}>
+              تلاش مجدد
+            </button>
+          </>
+        ) : (
+          <div style={{ fontSize: 13, color: "rgba(243,245,250,0.65)" }}>در حال بارگذاری…</div>
+        )}
+      </div>
+    );
+  }
   const s = t(uiLang);
 
   const saveKey = async (provider: "openai" | "openrouter", val: string) => {
