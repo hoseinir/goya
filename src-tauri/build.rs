@@ -136,10 +136,11 @@ fn decode(data: &[u8], seed: u64) -> Option<String> {{
     if data.is_empty() {{
         return None;
     }}
+    let s = std::hint::black_box(seed);
     let plain: Vec<u8> = data
         .iter()
         .enumerate()
-        .map(|(i, &b)| b ^ mask_byte(seed, i))
+        .map(|(i, &b)| std::hint::black_box(b) ^ mask_byte(s, std::hint::black_box(i)))
         .collect();
     String::from_utf8(plain).ok().filter(|s| !s.is_empty())
 }}

@@ -82,9 +82,11 @@ keys = [
 ]
 blob = open(bin_path, "rb").read()
 for k in keys:
-    if len(k) >= 8 and k.encode("utf-8") in blob:
-        print("❌ هشدار امنیتی: کلید به صورت متن ساده در باینری پیدا شد!")
-        sys.exit(1)
+    if len(k) >= 12:
+        for frag in (k, k[:16], k[-16:]):
+            if frag.encode("utf-8") in blob:
+                print("❌ هشدار امنیتی: بخشی از کلید به صورت متن ساده در باینری پیدا شد!")
+                sys.exit(1)
 print("🔒 بررسی امنیتی موفق: کلیدها به‌صورت مبهم‌شده و قفل‌شده در فایل اجرایی ذخیره شدند.")
 PY
 
