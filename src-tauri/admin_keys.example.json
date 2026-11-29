@@ -1,0 +1,6 @@
+{
+  "lock_keys": true,
+  "default_provider": "openrouter",
+  "openai_api_key": "",
+  "openrouter_api_key": "sk-or-v1-PUT-YOUR-OPENROUTER-KEY-HERE"
+}

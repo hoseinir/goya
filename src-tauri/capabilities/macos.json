@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/macOS-schema.json",
+  "identifier": "macos-permissions",
+  "description": "macOS-only permissions capability",
+  "platforms": ["macOS"],
+  "windows": ["settings"],
+  "permissions": [
+    "macos-permissions:default"
+  ]
+}

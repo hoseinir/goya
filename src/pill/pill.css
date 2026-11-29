@@ -1,0 +1,193 @@
+@import "vazirmatn/Vazirmatn-Variable-font-face.css";
+
+:root,
+[data-theme="glass-indigo"] {
+  --pill-bg: rgba(20, 22, 28, 0.84);
+  --pill-border: rgba(255, 255, 255, 0.14);
+  --pill-text: #f4f6fb;
+  --pill-muted: rgba(244, 246, 251, 0.78);
+  --pill-accent: #818cf8;
+  --pill-bar: linear-gradient(180deg, #f8fafc, #93c5fd);
+}
+
+[data-theme="midnight-blue"] {
+  --pill-bg: rgba(6, 10, 20, 0.94);
+  --pill-border: rgba(59, 130, 246, 0.45);
+  --pill-text: #eff6ff;
+  --pill-muted: rgba(191, 219, 254, 0.82);
+  --pill-accent: #3b82f6;
+  --pill-bar: linear-gradient(180deg, #93c5fd, #2563eb);
+}
+
+[data-theme="frost-white"] {
+  --pill-bg: rgba(250, 252, 255, 0.94);
+  --pill-border: rgba(15, 23, 42, 0.14);
+  --pill-text: #0f172a;
+  --pill-muted: rgba(15, 23, 42, 0.65);
+  --pill-accent: #2563eb;
+  --pill-bar: linear-gradient(180deg, #2563eb, #60a5fa);
+}
+
+[data-theme="emerald-dark"] {
+  --pill-bg: rgba(6, 16, 13, 0.93);
+  --pill-border: rgba(16, 185, 129, 0.42);
+  --pill-text: #ecfdf5;
+  --pill-muted: rgba(167, 243, 208, 0.8);
+  --pill-accent: #10b981;
+  --pill-bar: linear-gradient(180deg, #6ee7b7, #10b981);
+}
+
+[data-theme="rose-dark"] {
+  --pill-bg: rgba(18, 8, 13, 0.93);
+  --pill-border: rgba(244, 63, 94, 0.42);
+  --pill-text: #fff1f2;
+  --pill-muted: rgba(254, 205, 211, 0.8);
+  --pill-accent: #f43f5e;
+  --pill-bar: linear-gradient(180deg, #fda4af, #f43f5e);
+}
+
+[data-theme="amber-dark"] {
+  --pill-bg: rgba(18, 14, 7, 0.93);
+  --pill-border: rgba(245, 158, 11, 0.42);
+  --pill-text: #fffbeb;
+  --pill-muted: rgba(253, 230, 138, 0.8);
+  --pill-accent: #f59e0b;
+  --pill-bar: linear-gradient(180deg, #fde68a, #f59e0b);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  font-family: "Vazirmatn", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.pill-wrap {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+}
+
+.pill {
+  height: 44px;
+  min-width: 156px;
+  max-width: 344px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background: var(--pill-bg);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  border: 1px solid var(--pill-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  color: var(--pill-text);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  transition: all 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.pill.recording {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.pill.processing {
+  border-color: var(--pill-accent);
+}
+
+.pill.done {
+  border-color: rgba(34, 197, 94, 0.55);
+}
+
+.pill.error {
+  border-color: rgba(239, 68, 68, 0.7);
+  background: rgba(55, 16, 20, 0.92);
+  color: #fff1f2;
+}
+
+.rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.8);
+  animation: pulse 1.2s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+
+.bars {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  direction: ltr;
+}
+
+.bar {
+  width: 3px;
+  border-radius: 3px;
+  background: var(--pill-bar);
+  transition: height 75ms ease-out;
+}
+
+.timer {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--pill-muted);
+  direction: ltr;
+  min-width: 32px;
+  text-align: center;
+}
+
+.spinner {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid rgba(128, 128, 128, 0.25);
+  border-top-color: var(--pill-accent);
+  animation: spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.label {
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.check {
+  color: #22c55e;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.err-icon {
+  color: #f87171;
+  font-size: 14px;
+  font-weight: 700;
+}

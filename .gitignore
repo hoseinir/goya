@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.buildcache/
+src-tauri/target/
+src-tauri/admin_keys.json
+src-tauri/resources/bin/
+src-tauri/resources/bin-win/
+release/
+.DS_Store

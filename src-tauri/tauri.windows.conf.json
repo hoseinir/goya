@@ -1,0 +1,53 @@
+{
+  "app": {
+    "macOSPrivateApi": false,
+    "windows": [
+      {
+        "label": "settings",
+        "title": "Goya — گویا",
+        "url": "index.html",
+        "width": 780,
+        "height": 580,
+        "minWidth": 680,
+        "minHeight": 480,
+        "visible": false,
+        "transparent": false,
+        "decorations": true,
+        "center": true
+      },
+      {
+        "label": "pill",
+        "title": "Goya Pill",
+        "url": "pill.html",
+        "width": 360,
+        "height": 56,
+        "visible": false,
+        "transparent": true,
+        "decorations": false,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "shadow": false
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "resources/bin/whisper-cli": null,
+      "resources/bin-win/*": "bin/"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "languages": ["English"],
+        "compression": "lzma"
+      }
+    }
+  }
+}
