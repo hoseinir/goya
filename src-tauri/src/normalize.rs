@@ -34,8 +34,10 @@ pub fn normalize(input: &str, digits: &str) -> String {
             'ي' | 'ى' => Some('ی'),
             'ك' => Some('ک'),
             'ۀ' => Some('ه'),
+            'أ' | 'إ' => Some('ا'),
             'ـ' => None, // tatweel
-            '\u{064C}'..='\u{0652}' => None, // harakat (keep \u{064B} tanwin fath as in اصلاً / واقعاً)
+            // Strip ALL Arabic diacritics & tanwin (ً ٌ ٍ َ ُ ِ ّ ْ ٰ etc.) so words read naturally like human typing (مثلا، صرفا، واقعا)
+            '\u{064B}'..='\u{065F}' | '\u{0670}' => None,
             _ => Some(c),
         })
         .collect();
@@ -43,7 +45,9 @@ pub fn normalize(input: &str, digits: &str) -> String {
     // punctuation in Persian context
     s = RE_PERSIAN_QMARK.replace_all(&s, "$1؟").to_string();
     s = RE_PERSIAN_COMMA.replace_all(&s, "$1،").to_string();
-    s = RE_PERSIAN_SEMI.replace_all(&s, "$1؛").to_string();
+    s = RE_PERSIAN_SEMI.replace_all(&s, "$1،").to_string();
+    // Replace robotic semicolons / em-dashes with lighter human punctuation
+    s = s.replace('؛', "،").replace('—', " - ").replace('–', " - ");
 
     // ZWNJ rules
     s = replace_all_repeat(&RE_MI, s, &format!("$1$2{ZWNJ}$3"));
@@ -125,5 +129,6 @@ mod tests {
         assert_eq!(normalize("12 تا GPT-4o", "persian"), "۱۲ تا GPT-4o");
         assert_eq!(normalize("بزرگ تر", "latin"), "بزرگ\u{200C}تر");
         assert_eq!(normalize("نمی دونم", "latin"), "نمی\u{200C}دونم");
+        assert_eq!(normalize("مثلاً صرفاً واقعاً اِستفادهِ", "latin"), "مثلا صرفا واقعا استفاده");
     }
 }
