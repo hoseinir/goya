@@ -182,6 +182,8 @@ export const STRINGS = {
     copied: "کپی شد ✓",
     copy: "کپی",
     retry: "تلاش دوباره",
+    statsTitle: "سرعت هر مدل (میانه، از کلید تا متن)",
+    statsRuns: (n: number) => `${n} بار`,
     retrying: "در حال ارسال…",
     failedBadge: "ناموفق",
 
@@ -365,6 +367,8 @@ export const STRINGS = {
     copied: "Copied ✓",
     copy: "Copy",
     retry: "Retry",
+    statsTitle: "Speed per model (median, key-up to text)",
+    statsRuns: (n: number) => `${n} runs`,
     retrying: "Sending…",
     failedBadge: "Failed",
 

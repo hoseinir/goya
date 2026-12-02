@@ -21,6 +21,7 @@ import {
   formatShortcut,
 } from "../types";
 import { t, THEMES } from "../i18n";
+import { IconGeneral, IconModels, IconOffline, IconCompare, IconNetwork, IconHistory } from "./icons";
 
 type Tab = "general" | "models" | "offline" | "compare" | "network" | "history";
 
@@ -127,6 +128,11 @@ function domCodeToKeyName(code: string): string | null {
   if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
   if (/^Numpad[0-9]$/.test(code)) return "Kp" + code.slice(6);
   return null;
+}
+
+/** "google/gemini-3.8-flash" → "gemini-3.8-flash" */
+function shortModel(m: string) {
+  return m.includes("/") ? m.slice(m.indexOf("/") + 1) : m;
 }
 
 export function App() {
@@ -526,13 +532,13 @@ export function App() {
   const keysLocked = keyPreviews.locked;
   const isWin = status.platform === "windows";
 
-  const navItems: { id: Tab; label: string; icon: string }[] = [
-    { id: "general", label: s.navGeneral, icon: "⌨️" },
-    { id: "models", label: keysLocked ? s.navModelsLocked : s.navModels, icon: "✨" },
-    { id: "offline", label: s.navOffline, icon: "💾" },
-    { id: "compare", label: s.navCompare, icon: "⚖️" },
-    { id: "network", label: s.navNetwork, icon: "🌐" },
-    { id: "history", label: s.navHistory, icon: "🕘" },
+  const navItems: { id: Tab; label: string; icon: JSX.Element }[] = [
+    { id: "general", label: s.navGeneral, icon: <IconGeneral /> },
+    { id: "models", label: keysLocked ? s.navModelsLocked : s.navModels, icon: <IconModels /> },
+    { id: "offline", label: s.navOffline, icon: <IconOffline /> },
+    { id: "compare", label: s.navCompare, icon: <IconCompare /> },
+    { id: "network", label: s.navNetwork, icon: <IconNetwork /> },
+    { id: "history", label: s.navHistory, icon: <IconHistory /> },
   ];
 
   return (
@@ -586,7 +592,7 @@ export function App() {
               <div className="page-sub">{s.generalSub}</div>
 
               {status.platform === "macos" && (
-                <div className="card">
+                <div className={`card ${needsPerms || !perms.input ? "" : "card-compact"}`}>
                   <div className="card-title">
                     <span>{s.permsCard}</span>
                     {!needsPerms ? (
@@ -595,6 +601,8 @@ export function App() {
                       <span className="badge badge-warn">{s.permsNeeds}</span>
                     )}
                   </div>
+                  {(needsPerms || !perms.input) && (
+                  <>
                   <div className="row">
                     <div className="row-info">
                       <div className="row-label">{s.permMic}</div>
@@ -642,49 +650,10 @@ export function App() {
                       </button>
                     )}
                   </div>
+                  </>
+                  )}
                 </div>
               )}
-
-              {/* Appearance & Language */}
-              <div className="card">
-                <div className="card-title">{s.appearanceCard}</div>
-                <div className="row">
-                  <div className="row-info">
-                    <div className="row-label">{s.uiLangLabel}</div>
-                    <div className="row-desc">{s.uiLangDesc}</div>
-                  </div>
-                  <div className="segmented">
-                    <button className={uiLang === "fa" ? "active" : ""} onClick={() => update({ ui_lang: "fa" })}>
-                      فارسی
-                    </button>
-                    <button className={uiLang === "en" ? "active" : ""} onClick={() => update({ ui_lang: "en" })}>
-                      English
-                    </button>
-                  </div>
-                </div>
-
-                <div className="row" style={{ flexDirection: "column", alignItems: "stretch" }}>
-                  <div className="row-info">
-                    <div className="row-label">{s.themeLabel}</div>
-                    <div className="row-desc">{s.themeDesc}</div>
-                  </div>
-                  <div className="theme-grid">
-                    {THEMES.map((th) => (
-                      <button
-                        key={th.id}
-                        type="button"
-                        className={`theme-swatch ${theme === th.id ? "active" : ""}`}
-                        onClick={() => update({ theme: th.id })}
-                      >
-                        <span className="swatch-preview" style={{ background: th.bg }}>
-                          <span className="swatch-dot" style={{ background: th.accent }} />
-                        </span>
-                        <span>{uiLang === "en" ? th.en : th.fa}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
 
               <div className="card">
                 <div className="card-title">{s.shortcutCard}</div>
@@ -855,6 +824,47 @@ export function App() {
                   <Switch on={settings.autostart} onChange={(v) => update({ autostart: v })} />
                 </div>
               </div>
+              {/* Appearance & Language */}
+              <div className="card">
+                <div className="card-title">{s.appearanceCard}</div>
+                <div className="row">
+                  <div className="row-info">
+                    <div className="row-label">{s.uiLangLabel}</div>
+                    <div className="row-desc">{s.uiLangDesc}</div>
+                  </div>
+                  <div className="segmented">
+                    <button className={uiLang === "fa" ? "active" : ""} onClick={() => update({ ui_lang: "fa" })}>
+                      فارسی
+                    </button>
+                    <button className={uiLang === "en" ? "active" : ""} onClick={() => update({ ui_lang: "en" })}>
+                      English
+                    </button>
+                  </div>
+                </div>
+
+                <div className="row" style={{ flexDirection: "column", alignItems: "stretch" }}>
+                  <div className="row-info">
+                    <div className="row-label">{s.themeLabel}</div>
+                    <div className="row-desc">{s.themeDesc}</div>
+                  </div>
+                  <div className="theme-grid">
+                    {THEMES.map((th) => (
+                      <button
+                        key={th.id}
+                        type="button"
+                        className={`theme-swatch ${theme === th.id ? "active" : ""}`}
+                        onClick={() => update({ theme: th.id })}
+                      >
+                        <span className="swatch-preview" style={{ background: th.bg }}>
+                          <span className="swatch-dot" style={{ background: th.accent }} />
+                        </span>
+                        <span>{uiLang === "en" ? th.en : th.fa}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
             </>
           )}
 
@@ -1614,63 +1624,102 @@ export function App() {
                   {s.historyEmpty(formatShortcut(settings.shortcut, uiLang, status.platform))}
                 </div>
               ) : (
-                history.map((h) => (
+                <>
+                  {(() => {
+                    const ok = history.filter((h) => !h.error && h.timings?.total_ms > 0);
+                    if (ok.length === 0) return null;
+                    const by = new Map<string, number[]>();
+                    ok.forEach((h) => by.set(h.model, [...(by.get(h.model) || []), h.timings.total_ms]));
+                    const median = (v: number[]) => {
+                      const x = [...v].sort((p, q) => p - q);
+                      return x[Math.floor(x.length / 2)];
+                    };
+                    const rows = [...by.entries()]
+                      .map(([m, v]) => ({ m, n: v.length, med: median(v) }))
+                      .sort((p, q) => q.n - p.n);
+                    const maxMed = Math.max(...rows.map((r) => r.med));
+                    return (
+                      <div className="card stats-card">
+                        <div className="card-title">{s.statsTitle}</div>
+                        {rows.map((r) => (
+                          <div key={r.m} className="stat-row">
+                            <span className="stat-model en" title={r.m}>
+                              {shortModel(r.m)}
+                            </span>
+                            <span className="stat-bar">
+                              <span style={{ width: `${Math.max(6, (r.med / maxMed) * 100)}%` }} />
+                            </span>
+                            <span className="stat-val en">{(r.med / 1000).toFixed(1)}s</span>
+                            <span className="stat-n">{s.statsRuns(r.n)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                {history.map((h) => (
                   <div key={`${h.id}-${h.ts}`} className={`history-item ${h.error ? "failed" : ""}`}>
                     {h.error ? (
                       <div className="history-error">
-                        <span className="badge badge-warn">{s.failedBadge}</span> <span>{h.error}</span>
+                        <span className="badge badge-warn">{s.failedBadge}</span>{" "}
+                        <span dir="auto">{h.error}</span>
                         {retryErr[h.id] && <div className="history-retry-err">{retryErr[h.id]}</div>}
                       </div>
                     ) : (
-                      <div className="history-text">{h.text}</div>
+                      <div className="history-text" dir="auto">
+                        {h.text}
+                      </div>
                     )}
                     <div className="history-meta">
-                      <div className="flex-row" style={{ flexWrap: "wrap" }}>
-                        <span>{h.ts}</span>
-                        <span>•</span>
-                        <span className="ltr">{h.model}</span>
-                        <span>•</span>
-                        <span>
-                          {s.totalLbl} <strong>{(h.timings.total_ms / 1000).toFixed(2)}s</strong> ({s.encLbl}{" "}
-                          {h.timings.encode_ms}ms | {s.reqLbl} {h.timings.request_ms}ms
-                          {h.timings.model_ms ? ` / ${s.modelLbl} ${h.timings.model_ms}ms` : ""} | {s.pasteLbl}{" "}
-                          {h.timings.paste_ms}ms)
+                      <div className="flex-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                        <span className="en">{h.ts}</span>
+                        <span className="dot-sep" />
+                        <span className="en" title={h.model}>
+                          {shortModel(h.model)}
                         </span>
+                        {!h.error && h.timings?.total_ms > 0 && (
+                          <span
+                            className="time-chip en"
+                            title={`${s.encLbl} ${h.timings.encode_ms}ms · ${s.reqLbl} ${h.timings.request_ms}ms · ${s.pasteLbl} ${h.timings.paste_ms}ms · ${h.route}`}
+                          >
+                            {(h.timings.total_ms / 1000).toFixed(1)}s
+                          </span>
+                        )}
                         {h.fallback && <span className="badge badge-warn">{s.offlineOpt}</span>}
                       </div>
                       {h.error ? (
-                      <button
-                        className="btn btn-primary btn-sm"
-                        disabled={retryingId === h.id}
-                        onClick={async () => {
-                          setRetryingId(h.id);
-                          setRetryErr((m) => ({ ...m, [h.id]: "" }));
-                          try {
-                            await invoke("retry_history_entry", { id: h.id });
-                          } catch (e: any) {
-                            setRetryErr((m) => ({ ...m, [h.id]: String(e) }));
-                          } finally {
-                            setTimeout(() => setRetryingId(null), 1500);
-                          }
-                        }}
-                      >
-                        {retryingId === h.id ? s.retrying : s.retry}
-                      </button>
+                        <button
+                          className="btn btn-primary btn-sm"
+                          disabled={retryingId === h.id}
+                          onClick={async () => {
+                            setRetryingId(h.id);
+                            setRetryErr((m) => ({ ...m, [h.id]: "" }));
+                            try {
+                              await invoke("retry_history_entry", { id: h.id });
+                            } catch (e: any) {
+                              setRetryErr((m) => ({ ...m, [h.id]: String(e) }));
+                            } finally {
+                              setTimeout(() => setRetryingId(null), 1500);
+                            }
+                          }}
+                        >
+                          {retryingId === h.id ? s.retrying : s.retry}
+                        </button>
                       ) : (
-                      <button
-                        className="btn btn-sm"
-                        onClick={async () => {
-                          await invoke("copy_text", { text: h.text });
-                          setCopiedId(h.id);
-                          setTimeout(() => setCopiedId(null), 1500);
-                        }}
-                      >
-                        {copiedId === h.id ? s.copied : s.copy}
-                      </button>
+                        <button
+                          className="btn btn-sm btn-ghost"
+                          onClick={async () => {
+                            await invoke("copy_text", { text: h.text });
+                            setCopiedId(h.id);
+                            setTimeout(() => setCopiedId(null), 1500);
+                          }}
+                        >
+                          {copiedId === h.id ? s.copied : s.copy}
+                        </button>
                       )}
                     </div>
                   </div>
-                ))
+                ))}
+                </>
               )}
             </>
           )}

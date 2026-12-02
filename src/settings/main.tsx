@@ -42,10 +42,16 @@ class ErrorBoundary extends React.Component<
   }
 }
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
+async function boot() {
+  if (import.meta.env.DEV && !(window as any).__TAURI_INTERNALS__) {
+    await import("../dev-mock");
+  }
+  ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
       <App />
     </ErrorBoundary>
   </React.StrictMode>
-);
+  );
+}
+boot();
