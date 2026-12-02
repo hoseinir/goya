@@ -5,6 +5,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/env.sh"
 
+# makensis aborts with std::bad_alloc when no UTF-8 locale is set (e.g. non-login shells).
+export LANG="${LANG:-en_US.UTF-8}"
+export LC_ALL="${LC_ALL:-en_US.UTF-8}"
+[ -z "${LANG##*UTF-8*}" ] || export LANG=en_US.UTF-8
+
 # Local cross-build toolchain under ~/.local
 export PATH="$HOME/.local/bin:$HOME/.local/llvm/bin:$HOME/.local/nsis/bin:$PATH"
 if [ -d "$HOME/.local/nsis/share/nsis" ]; then
