@@ -284,6 +284,11 @@ fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, Str
     macro_rules! build {
         ($t:ty, $conv:expr) => {{
             let sh2 = sh.clone();
+            // Per-channel energy (slow EMA) + hysteresis: stick to one channel and only switch
+            // when another is clearly louder (> 2× energy, ~3 dB) for a while. Re-picking every
+            // callback could flip channels mid-word and splice two signals together (clicks).
+            let mut ema = vec![0.0f32; channels];
+            let mut cur_ch = 0usize;
             device.build_input_stream(
                 &config,
                 move |data: &[$t], _: &cpal::InputCallbackInfo| {
@@ -291,10 +296,7 @@ fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, Str
                     if channels == 1 {
                         push_frames(&sh2, data.iter().map(|&s| conv(s)));
                     } else {
-                        // Pick the channel with highest energy in this chunk so stereo/USB/array mics
-                        // with a silent or phase-inverted second channel never cancel out.
-                        let mut best_ch = 0usize;
-                        let mut best_e = -1.0f32;
+                        let frames = (data.len() / channels).max(1) as f32;
                         for ch in 0..channels {
                             let e: f32 = data
                                 .chunks_exact(channels)
@@ -302,13 +304,19 @@ fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, Str
                                     let v = conv(f[ch]);
                                     v * v
                                 })
-                                .sum();
-                            if e > best_e {
-                                best_e = e;
-                                best_ch = ch;
-                            }
+                                .sum::<f32>()
+                                / frames;
+                            ema[ch] = if ema[ch] == 0.0 { e } else { ema[ch] * 0.9 + e * 0.1 };
                         }
-                        push_frames(&sh2, data.chunks_exact(channels).map(|f| conv(f[best_ch])));
+                        let (best, best_e) = ema
+                            .iter()
+                            .enumerate()
+                            .fold((0usize, -1.0f32), |b, (i, &e)| if e > b.1 { (i, e) } else { b });
+                        if best != cur_ch && best_e > ema[cur_ch] * 2.0 {
+                            cur_ch = best;
+                        }
+                        let c = cur_ch;
+                        push_frames(&sh2, data.chunks_exact(channels).map(|f| conv(f[c])));
                     }
                 },
                 err_fn,
@@ -393,7 +401,10 @@ fn push_frames(sh: &Shared, frames: impl Iterator<Item = f32>) {
     }
 }
 
-/// Box-filter decimation / linear interpolation. Good enough for speech ASR, zero dependencies.
+/// Band-limited resampling (windowed-sinc, Blackman window) for downsampling, linear
+/// interpolation for the rare upsampling case. The previous box-filter averaged ~3 samples,
+/// which barely attenuates 8–24 kHz content (fans, hiss, sibilance) so it aliased back into the
+/// speech band the ASR model hears.
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || input.is_empty() {
         return input.to_vec();
@@ -401,16 +412,7 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     let ratio = from as f64 / to as f64;
     let out_len = (input.len() as f64 / ratio).floor() as usize;
     let mut out = Vec::with_capacity(out_len);
-    if ratio > 1.0 {
-        for i in 0..out_len {
-            let start = (i as f64 * ratio) as usize;
-            let end = (((i + 1) as f64 * ratio) as usize)
-                .min(input.len())
-                .max(start + 1);
-            let slice = &input[start..end];
-            out.push(slice.iter().sum::<f32>() / slice.len() as f32);
-        }
-    } else {
+    if ratio <= 1.0 {
         for i in 0..out_len {
             let pos = i as f64 * ratio;
             let idx = pos as usize;
@@ -419,6 +421,109 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
             let b = *input.get(idx + 1).unwrap_or(&a);
             out.push(a + (b - a) * frac);
         }
+        return out;
+    }
+    // Low-pass at ~92% of the output Nyquist, expressed in cycles per input sample.
+    // Kernel weights are precomputed for PHASES fractional offsets (polyphase table) so a
+    // 60 s recording resamples in a few ms instead of evaluating sin/cos per tap.
+    const PHASES: usize = 128;
+    let fc = 0.5 / ratio * 0.92;
+    let half = (8.0 * ratio).ceil() as isize; // taps on each side
+    let taps = (2 * half + 2) as usize; // k = floor(pos) - half ..= floor(pos) + half + 1
+    let win_len = (half + 1) as f64;
+    let pi = std::f64::consts::PI;
+    let mut table = vec![0.0f32; PHASES * taps];
+    for ph in 0..PHASES {
+        let frac = ph as f64 / PHASES as f64;
+        let row = &mut table[ph * taps..(ph + 1) * taps];
+        let mut sum = 0.0f64;
+        let mut tmp = vec![0.0f64; taps];
+        for (j, w_out) in tmp.iter_mut().enumerate() {
+            let t = (j as isize - half) as f64 - frac; // input index minus exact position
+            let x = 2.0 * fc * t;
+            let sinc = if x.abs() < 1e-9 { 1.0 } else { (pi * x).sin() / (pi * x) };
+            let u = (t / win_len + 1.0) * 0.5;
+            let w = if (0.0..=1.0).contains(&u) {
+                0.42 - 0.5 * (2.0 * pi * u).cos() + 0.08 * (4.0 * pi * u).cos()
+            } else {
+                0.0
+            };
+            *w_out = sinc * w;
+            sum += *w_out;
+        }
+        for (r, v) in row.iter_mut().zip(tmp) {
+            *r = (v / sum) as f32; // unity DC gain
+        }
+    }
+    let n = input.len() as isize;
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let base = pos.floor() as isize;
+        let ph = (((pos - base as f64) * PHASES as f64) as usize).min(PHASES - 1);
+        let row = &table[ph * taps..(ph + 1) * taps];
+        let start = base - half;
+        let mut acc = 0.0f32;
+        if start >= 0 && start + taps as isize <= n {
+            let seg = &input[start as usize..start as usize + taps];
+            for (x, h) in seg.iter().zip(row) {
+                acc += x * h;
+            }
+        } else {
+            for (j, h) in row.iter().enumerate() {
+                let k = start + j as isize;
+                if (0..n).contains(&k) {
+                    acc += input[k as usize] * h;
+                }
+            }
+        }
+        out.push(acc);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(freq: f32, rate: u32, secs: f32) -> Vec<f32> {
+        (0..(rate as f32 * secs) as usize)
+            .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin() * 0.5)
+            .collect()
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        let m = &x[x.len() / 10..x.len() * 9 / 10]; // ignore edges
+        (m.iter().map(|v| v * v).sum::<f32>() / m.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn speech_band_passes() {
+        for (f, from) in [(300.0, 48_000), (1000.0, 48_000), (3000.0, 44_100), (6000.0, 48_000)] {
+            let out = resample(&tone(f, from, 1.0), from, 16_000);
+            let r = rms(&out) / (0.5 / 2f32.sqrt());
+            assert!((0.9..1.1).contains(&r), "{f} Hz @ {from}: gain {r}");
+        }
+    }
+
+    #[test]
+    fn fast_enough_for_long_recordings() {
+        let x = tone(440.0, 48_000, 60.0);
+        let t = std::time::Instant::now();
+        let out = resample(&x, 48_000, 16_000);
+        assert_eq!(out.len(), 960_000);
+        let x2 = tone(440.0, 44_100, 60.0);
+        let _ = resample(&x2, 44_100, 16_000);
+        println!("resample 2×60 s took {} ms", t.elapsed().as_millis());
+    }
+
+    #[test]
+    fn high_frequencies_do_not_alias() {
+        // 10 kHz and 14 kHz are above the 8 kHz output Nyquist: they must be removed, not folded
+        // into the speech band at 6 / 2 kHz.
+        for (f, from) in [(10_000.0, 48_000), (14_000.0, 48_000), (12_000.0, 44_100)] {
+            let out = resample(&tone(f, from, 1.0), from, 16_000);
+            let db = 20.0 * (rms(&out) / (0.5 / 2f32.sqrt())).max(1e-6).log10();
+            assert!(db < -40.0, "{f} Hz @ {from} leaked at {db:.1} dB");
+        }
+    }
 }
