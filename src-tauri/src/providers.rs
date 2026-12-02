@@ -124,6 +124,63 @@ fn timeout_for(secs: f32) -> Duration {
     Duration::from_secs_f32(15.0 + secs * 0.5)
 }
 
+/// How long to wait before firing a duplicate (hedged) request. Measured Gemini 3 Flash latency
+/// is ~3 s for short clips and ~4 s for 37 s clips, so anything well past that is a stuck
+/// upstream/provider and a fresh request usually wins.
+fn hedge_after(secs: f32) -> Duration {
+    Duration::from_secs_f32((5.0 + secs * 0.12).min(12.0))
+}
+
+async fn transcribe_once(
+    net: &Net,
+    s: &Settings,
+    provider: &str,
+    model: &str,
+    kind: &str,
+    audio: &Audio,
+) -> Result<Transcript, ProviderError> {
+    match provider {
+        "openai" => openai_transcribe(net, s, model, audio).await,
+        "openrouter" if kind == "transcription" => openrouter_stt(net, s, model, audio).await,
+        "openrouter" => openrouter_chat_audio(net, s, model, audio).await,
+        other => Err(ProviderError::Api(format!("provider ناشناخته: {other}"))),
+    }
+}
+
+/// Runs one request; if it hasn't answered within `hedge_after`, starts an identical second
+/// request in parallel and returns whichever succeeds first. Cuts the 15–45 s tail latencies.
+async fn transcribe_hedged(
+    net: &Net,
+    s: &Settings,
+    provider: &str,
+    model: &str,
+    kind: &str,
+    audio: &Audio,
+) -> Result<Transcript, ProviderError> {
+    let first = transcribe_once(net, s, provider, model, kind, audio);
+    tokio::pin!(first);
+    tokio::select! {
+        r = &mut first => return r,
+        _ = tokio::time::sleep(hedge_after(audio.secs)) => {}
+    }
+    log::warn!(
+        "no answer from {provider}/{model} after {:.1}s — sending hedged backup request",
+        hedge_after(audio.secs).as_secs_f32()
+    );
+    let second = transcribe_once(net, s, provider, model, kind, audio);
+    tokio::pin!(second);
+    tokio::select! {
+        r = &mut first => match r {
+            Ok(tr) => Ok(tr),
+            Err(_) => second.await.map(|mut tr| { tr.route = format!("{} (hedge)", tr.route); tr }),
+        },
+        r = &mut second => match r {
+            Ok(mut tr) => { tr.route = format!("{} (hedge)", tr.route); Ok(tr) }
+            Err(_) => first.await,
+        },
+    }
+}
+
 pub async fn transcribe(
     net: &Net,
     s: &Settings,
@@ -132,25 +189,35 @@ pub async fn transcribe(
     kind: &str,
     audio: &Audio,
 ) -> Result<Transcript, ProviderError> {
-    let mut last_err = None;
-    for attempt in 0..3 {
-        let res = match provider {
-            "openai" => openai_transcribe(net, s, model, audio).await,
-            "openrouter" if kind == "transcription" => openrouter_stt(net, s, model, audio).await,
-            "openrouter" => openrouter_chat_audio(net, s, model, audio).await,
-            other => return Err(ProviderError::Api(format!("provider ناشناخته: {other}"))),
-        };
-        match res {
-            Ok(tr) => return Ok(tr),
-            Err(ProviderError::Transient(e)) if attempt < 2 => {
-                log::warn!("transient API error (attempt {}): {e} — retrying…", attempt + 1);
-                last_err = Some(ProviderError::Transient(e));
-                tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+    // Hard overall budget so route fallbacks × retries × hedges can never hang for minutes;
+    // on expiry the engine can still fall back to offline.
+    let budget = timeout_for(audio.secs).mul_f32(1.6);
+    let work = async {
+        let mut last_err = None;
+        for attempt in 0..3u64 {
+            match transcribe_hedged(net, s, provider, model, kind, audio).await {
+                Ok(tr) => return Ok(tr),
+                Err(ProviderError::Transient(e)) if attempt < 2 => {
+                    log::warn!("transient API error (attempt {}): {e} — retrying…", attempt + 1);
+                    last_err = Some(ProviderError::Transient(e));
+                    // 429 "could not verify credits" / 502 empty response need a real pause
+                    tokio::time::sleep(Duration::from_millis(500 + 900 * attempt)).await;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+        }
+        Err(last_err.unwrap_or_else(|| ProviderError::Api("خطای نامشخص".into())))
+    };
+    match tokio::time::timeout(budget, work).await {
+        Ok(r) => r,
+        Err(_) => {
+            log::warn!("transcription budget of {:.0}s exceeded", budget.as_secs_f32());
+            Err(ProviderError::Network(format!(
+                "پاسخی در {:.0} ثانیه نیامد — اینترنت/VPN را چک کنید",
+                budget.as_secs_f32()
+            )))
         }
     }
-    Err(last_err.unwrap_or_else(|| ProviderError::Api("خطای نامشخص".into())))
 }
 
 async fn openai_transcribe(net: &Net, s: &Settings, model: &str, audio: &Audio) -> Result<Transcript, ProviderError> {
@@ -269,11 +336,61 @@ Rules:\n\
     )
 }
 
+/// How we ask the model not to "think" before transcribing. Thinking adds 1.5–5 s and hundreds of
+/// tokens for zero transcription benefit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reasoning {
+    /// `{"enabled": false}` — works on Gemini 2.x Flash.
+    Disable,
+    /// `{"effort": "minimal"}` — Gemini 3.x (thinking can't be disabled there: 400 "Reasoning is mandatory").
+    Minimal,
+    Low,
+    /// Don't send the field at all.
+    Omit,
+}
+
+impl Reasoning {
+    fn json(self) -> Option<Value> {
+        match self {
+            Reasoning::Disable => Some(json!({ "enabled": false })),
+            Reasoning::Minimal => Some(json!({ "effort": "minimal" })),
+            Reasoning::Low => Some(json!({ "effort": "low" })),
+            Reasoning::Omit => None,
+        }
+    }
+    fn next(self) -> Option<Reasoning> {
+        match self {
+            Reasoning::Disable => Some(Reasoning::Minimal),
+            Reasoning::Minimal => Some(Reasoning::Low),
+            Reasoning::Low => Some(Reasoning::Omit),
+            Reasoning::Omit => None,
+        }
+    }
+}
+
+/// Remembers which reasoning setting each model accepted, so a rejected setting costs a 400
+/// round-trip (and a full re-upload) only once per app run instead of on every dictation.
+static REASONING_OK: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::HashMap<String, Reasoning>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
+fn initial_reasoning(model: &str) -> Reasoning {
+    if let Some(r) = REASONING_OK.lock().get(model) {
+        return *r;
+    }
+    if !model.starts_with("google/gemini") {
+        Reasoning::Omit
+    } else if model.starts_with("google/gemini-2") {
+        Reasoning::Disable
+    } else {
+        Reasoning::Minimal
+    }
+}
+
 async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Audio) -> Result<Transcript, ProviderError> {
     let key = secrets::get("openrouter").ok_or(ProviderError::NoKey("OpenRouter".into()))?;
     // OpenAI chat audio models (gpt-audio, gpt-audio-mini) only accept wav/mp3 and reject flac.
     let prefer_wav = model.starts_with("openai/");
-    let make_body = |with_reasoning: bool, use_wav: bool| {
+    let make_body = |reasoning: Reasoning, use_wav: bool| {
         let (raw, fmt) = if use_wav {
             (&audio.wav, "wav")
         } else {
@@ -293,42 +410,49 @@ async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Aud
                 ]}
             ]
         });
-        if with_reasoning && model.contains("gemini") && model.contains("flash") {
-            body["reasoning"] = json!({ "enabled": false });
+        if let Some(r) = reasoning.json() {
+            body["reasoning"] = r;
         }
         body
     };
 
     let t = Instant::now();
     let mut use_wav = prefer_wav;
-    let mut with_reasoning = true;
-    let mut body = make_body(with_reasoning, use_wav);
-    let mut resp = net
-        .send(s, timeout_for(audio.secs), |c| {
-            openrouter_headers(c.post(format!("{OPENROUTER_BASE}/chat/completions")), &key).json(&body)
-        })
-        .await?;
-    let mut text_body = resp.text();
-    // Some models reject `reasoning.enabled = false` or `flac` format with 400; transparently retry.
-    if resp.status.as_u16() == 400 {
-        let low = text_body.to_lowercase();
-        let retry_reason = with_reasoning && low.contains("reason");
-        let retry_wav = !use_wav && (low.contains("flac") || low.contains("format") || low.contains("audio"));
-        if retry_reason || retry_wav {
-            if retry_reason {
-                with_reasoning = false;
-            }
-            if retry_wav {
-                use_wav = true;
-            }
-            body = make_body(with_reasoning, use_wav);
-            resp = net
-                .send(s, timeout_for(audio.secs), |c| {
-                    openrouter_headers(c.post(format!("{OPENROUTER_BASE}/chat/completions")), &key).json(&body)
-                })
-                .await?;
-            text_body = resp.text();
+    let mut reasoning = initial_reasoning(model);
+    let mut attempt = 0;
+    let (resp, text_body) = loop {
+        let body = make_body(reasoning, use_wav);
+        let resp = net
+            .send(s, timeout_for(audio.secs), |c| {
+                openrouter_headers(c.post(format!("{OPENROUTER_BASE}/chat/completions")), &key).json(&body)
+            })
+            .await?;
+        let text_body = resp.text();
+        if resp.status.as_u16() != 400 || attempt >= 3 {
+            break (resp, text_body);
         }
+        // Some models reject a reasoning setting or `flac` with 400; adjust and retry (logged —
+        // each retry re-uploads the whole clip).
+        let low = text_body.to_lowercase();
+        let next_reason = if low.contains("reason") { reasoning.next() } else { None };
+        let retry_wav = !use_wav && (low.contains("flac") || low.contains("format") || low.contains("audio"));
+        if next_reason.is_none() && !retry_wav {
+            break (resp, text_body);
+        }
+        log::warn!(
+            "{model} rejected request (reasoning={reasoning:?}, wav={use_wav}): {} — retrying",
+            text_body.chars().take(160).collect::<String>()
+        );
+        if let Some(r) = next_reason {
+            reasoning = r;
+        }
+        if retry_wav {
+            use_wav = true;
+        }
+        attempt += 1;
+    };
+    if resp.status.is_success() {
+        REASONING_OK.lock().insert(model.to_string(), reasoning);
     }
     if !resp.status.is_success() {
         return Err(api_error("OpenRouter", resp.status, &text_body));
@@ -340,6 +464,9 @@ async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Aud
             return Err(ProviderError::Transient(format!("OpenRouter: {err}")));
         }
         return Err(api_error("OpenRouter", reqwest::StatusCode::BAD_REQUEST, &text_body));
+    }
+    if let Some(rt) = v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().filter(|n| *n > 0) {
+        log::warn!("{model} spent {rt} reasoning tokens (reasoning={reasoning:?}) — slower than necessary");
     }
     let msg_content = &v["choices"][0]["message"]["content"];
     let text = if let Some(s) = msg_content.as_str() {
@@ -386,7 +513,7 @@ pub async fn cleanup(net: &Net, s: &Settings, text: &str) -> Result<String, Prov
     } else {
         s.cleanup_model.as_str()
     };
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "temperature": 0,
         "messages": [
@@ -394,6 +521,11 @@ pub async fn cleanup(net: &Net, s: &Settings, text: &str) -> Result<String, Prov
             { "role": "user", "content": text }
         ]
     });
+    if key_name == "openrouter" {
+        if let Some(r) = initial_reasoning(model).json() {
+            body["reasoning"] = r;
+        }
+    }
     let resp = net
         .send(s, Duration::from_secs(10), |c| {
             let rb = c.post(format!("{base}/chat/completions"));
@@ -591,4 +723,33 @@ pub async fn warm_up(net: &Net, s: &Settings) {
         _ => return,
     };
     net.warm(s, &url).await;
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    /// Live latency check against OpenRouter (uses the build's API key, costs a fraction of a cent).
+    /// GOYA_BENCH_DIR=<dir with short.flac/short.wav/long.flac/long.wav> cargo test live_gemini -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_gemini() {
+        let dir = std::env::var("GOYA_BENCH_DIR").expect("GOYA_BENCH_DIR");
+        let net = Net::default();
+        let s = Settings::default();
+        let model = std::env::var("GOYA_BENCH_MODEL").unwrap_or_else(|_| "google/gemini-3.8-flash".into());
+        for clip in ["short", "long", "short", "long"] {
+            let flac = std::fs::read(format!("{dir}/{clip}.flac")).unwrap();
+            let wav = std::fs::read(format!("{dir}/{clip}.wav")).unwrap();
+            let secs = (wav.len() as f32 - 44.0) / 32000.0;
+            let a = Audio { flac, wav, secs };
+            let t = Instant::now();
+            let r = transcribe(&net, &s, "openrouter", &model, "chat", &a).await;
+            match r {
+                Ok(tr) => println!("{clip} {secs:.1}s audio -> {} ms total (req {} ms): {:?}", t.elapsed().as_millis(), tr.request_ms, tr.text.chars().take(50).collect::<String>()),
+                Err(e) => println!("{clip}: ERROR {e}"),
+            }
+            println!("  reasoning cache: {:?}", REASONING_OK.lock().get(&model));
+        }
+    }
 }
