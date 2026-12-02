@@ -162,7 +162,10 @@ impl Net {
             .connect_timeout(Duration::from_millis(2500))
             .pool_idle_timeout(Duration::from_secs(120))
             .tcp_keepalive(Duration::from_secs(30))
-            .tcp_nodelay(true);
+            .tcp_nodelay(true)
+            // API keys only ever travel over TLS validated against the bundled Mozilla roots
+            // (rustls + webpki-roots): a user-installed MITM root CA cannot read them.
+            .https_only(true);
         if let Some(p) = &r.proxy {
             b = b.no_proxy().proxy(reqwest::Proxy::all(p).map_err(|e| e.to_string())?);
         } else if !r.system {

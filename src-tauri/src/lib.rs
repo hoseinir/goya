@@ -462,6 +462,7 @@ fn init_file_logger(data_dir: &std::path::Path) {
 }
 
 pub fn run() {
+    secrets::harden();
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

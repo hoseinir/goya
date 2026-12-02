@@ -15,6 +15,85 @@ mod embedded {
 const SERVICE: &str = "com.goya.app";
 static CACHE: Lazy<Mutex<HashMap<String, Option<String>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// Overwrites a secret buffer in a way the optimizer cannot elide.
+pub(crate) fn wipe(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// True when a debugger / injector is attached — the embedded key is then never decrypted.
+/// Only active in release builds so development and `cargo test` keep working.
+pub(crate) fn hostile_environment() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        false
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        platform_hostile()
+    }
+}
+
+#[cfg(all(not(debug_assertions), target_os = "macos"))]
+fn platform_hostile() -> bool {
+    for var in ["DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH"] {
+        if std::env::var_os(var).is_some() {
+            return true;
+        }
+    }
+    // struct kinfo_proc (648 bytes on 64-bit): kp_proc.p_flag is an i32 at offset 32; P_TRACED = 0x800.
+    const P_FLAG_OFFSET: usize = 32;
+    const P_TRACED: i32 = 0x0000_0800;
+    unsafe {
+        let mut info = [0u8; 1024];
+        let mut size = info.len();
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, libc::getpid()];
+        let rc = libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            info.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        );
+        if rc != 0 || size < P_FLAG_OFFSET + 4 {
+            return true;
+        }
+        let flag = i32::from_ne_bytes(info[P_FLAG_OFFSET..P_FLAG_OFFSET + 4].try_into().unwrap());
+        flag & P_TRACED != 0
+    }
+}
+
+#[cfg(all(not(debug_assertions), windows))]
+fn platform_hostile() -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::{CheckRemoteDebuggerPresent, IsDebuggerPresent};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        if IsDebuggerPresent() != 0 {
+            return true;
+        }
+        let mut remote = 0;
+        CheckRemoteDebuggerPresent(GetCurrentProcess(), &mut remote) != 0 && remote != 0
+    }
+}
+
+#[cfg(all(not(debug_assertions), not(any(target_os = "macos", windows))))]
+fn platform_hostile() -> bool {
+    false
+}
+
+/// Called once at startup: on macOS release builds with embedded keys, refuse debugger attachment.
+pub fn harden() {
+    #[cfg(all(not(debug_assertions), target_os = "macos"))]
+    if is_locked() {
+        unsafe {
+            libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 pub fn is_locked() -> bool {
     embedded::KEYS_LOCKED
 }
@@ -69,4 +148,20 @@ pub fn preview(name: &str) -> Option<String> {
         let head: String = k.chars().take(5).collect();
         format!("{head}…{tail}")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Round-trips the sealed key against admin_keys.json without ever printing it.
+    #[test]
+    fn embedded_key_round_trips() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/admin_keys.json");
+        let Ok(raw) = std::fs::read_to_string(path) else { return };
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for name in ["openai", "openrouter"] {
+            let want = v.get(format!("{name}_api_key")).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let got = super::embedded::get_embedded(name).unwrap_or_default();
+            assert!(want == got, "embedded {name} key does not round-trip");
+        }
+    }
 }
