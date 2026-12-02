@@ -63,6 +63,8 @@ export interface HistoryEntry {
   route: string;
   cost_usd: number | null;
   fallback: boolean;
+  /** set when transcription failed; audio is saved and can be retried */
+  error?: string | null;
   timings: Timings;
 }
 

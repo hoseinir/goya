@@ -790,6 +790,24 @@ select option {
   white-space: pre-wrap;
 }
 
+.history-item.failed {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.history-error {
+  font-size: 12.5px;
+  line-height: 1.7;
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.history-retry-err {
+  color: #f87171;
+  margin-top: 4px;
+}
+
 .history-meta {
   display: flex;
   flex-wrap: wrap;

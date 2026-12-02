@@ -6,8 +6,11 @@ const ZWNJ: &str = "\u{200C}";
 
 static RE_MI: Lazy<Regex> = Lazy::new(|| Regex::new(r"(^|[\s\u{200C}])(ن?می) +(\p{Arabic})").unwrap());
 static RE_PLURAL: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(\p{Arabic}) +(ها|های|هایی|هایم|هایت|هایش|هایمان|هایتان|هایشان|هامون|هاتون|هاشون)($|[\s.،؟!؛:)])").unwrap()
+    Regex::new(r"(\p{Arabic}) +(های|هایی|هایم|هایت|هایش|هایمان|هایتان|هایشان|هامون|هاتون|هاشون)($|[\s.،؟!؛:)])").unwrap()
 });
+/// Bare «ها» is only a plural suffix when more words follow it. At the end of a clause it is
+/// almost always the colloquial emphasis particle («مواظب باش ها»، «فردا میام ها») and must stay separate.
+static RE_PLURAL_HA: Lazy<Regex> = Lazy::new(|| Regex::new(r"(\p{Arabic}) +(ها)( +\p{Arabic})").unwrap());
 static RE_PLURAL_GLUED: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(\p{Arabic}ه)(ها|های|هایی)($|[\s.،؟!؛:)])").unwrap());
 static RE_TAR: Lazy<Regex> =
@@ -52,6 +55,7 @@ pub fn normalize(input: &str, digits: &str) -> String {
     // ZWNJ rules
     s = replace_all_repeat(&RE_MI, s, &format!("$1$2{ZWNJ}$3"));
     s = replace_all_repeat(&RE_PLURAL, s, &format!("$1{ZWNJ}$2$3"));
+    s = replace_all_repeat(&RE_PLURAL_HA, s, &format!("$1{ZWNJ}$2$3"));
     s = replace_all_repeat(&RE_PLURAL_GLUED, s, &format!("$1{ZWNJ}$2$3"));
     s = replace_all_repeat(&RE_TAR, s, &format!("$1{ZWNJ}$2$3"));
     s = replace_all_repeat(&RE_HEH_SUFFIX, s, &format!("$1{ZWNJ}$2$3"));
@@ -121,7 +125,12 @@ mod tests {
     #[test]
     fn basics() {
         assert_eq!(normalize("مي خواهم", "latin"), "می\u{200C}خواهم");
-        assert_eq!(normalize("خانه ها", "latin"), "خانه\u{200C}ها");
+        assert_eq!(normalize("خانه ها رو دیدم", "latin"), "خانه\u{200C}ها رو دیدم");
+        assert_eq!(normalize("کتاب های من", "latin"), "کتاب\u{200C}های من");
+        // colloquial emphasis «ها» stays a separate word
+        assert_eq!(normalize("مواظب باش ها", "latin"), "مواظب باش ها");
+        assert_eq!(normalize("حواست باشه ها، دیر نکنی", "latin"), "حواست باشه ها، دیر نکنی");
+        assert_eq!(normalize("فردا میام ها!", "latin"), "فردا میام ها!");
         assert_eq!(normalize("خانهها را دیدم", "latin"), "خانه\u{200C}ها را دیدم");
         assert_eq!(normalize("چطوري ?", "latin"), "چطوری؟");
         assert_eq!(normalize("سلام , خوبی", "latin"), "سلام، خوبی");

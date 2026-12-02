@@ -186,7 +186,7 @@ impl Engine {
             log::error!("recorder start failed: {e}");
             *self.phase.lock() = Phase::Idle;
             hotkey::set_busy(false);
-            self.show_pill_error(&format!("میکروفون: {e}"));
+            self.show_pill_error(&format!("میکروفون: {e}"), false);
             return;
         }
 
@@ -255,11 +255,8 @@ impl Engine {
             // (and CoreAudio's internal buffer) is never cut off.
             tokio::time::sleep(Duration::from_millis(280)).await;
             if eng.is_cancelled(seq) {
-                eng.recorder.cancel();
-                if !s.mic_always_on {
-                    eng.recorder.close();
-                }
-                eng.finish_idle();
+                // cancel_active() already stopped the recorder and reset the UI; a new
+                // recording may even have started since, so touch nothing here.
                 return;
             }
 
@@ -273,7 +270,6 @@ impl Engine {
             let audio_secs = raw_samples.len() as f32 / audio::TARGET_RATE as f32;
             let peak = raw_samples.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             let trimmed = vad::trim_silence(&raw_samples);
-            let trim_secs = trimmed.samples.len() as f32 / audio::TARGET_RATE as f32;
 
             if raw_samples.is_empty() {
                 log::warn!("mic delivered 0 samples (callbacks={})", eng.recorder.callbacks());
@@ -282,7 +278,7 @@ impl Engine {
                 } else {
                     "صدایی از میکروفون دریافت نشد — میکروفون را چک کنید"
                 };
-                eng.fail(msg);
+                eng.fail_job(seq, msg, false);
                 return;
             }
 
@@ -297,172 +293,292 @@ impl Engine {
                     } else {
                         "میکروفون بی‌صداست — ورودی میکروفون را در تنظیمات چک کنید"
                     };
-                    eng.fail(msg);
+                    eng.fail_job(seq, msg, false);
                 } else {
-                    eng.finish_idle();
+                    eng.finish_job_idle(seq);
                 }
                 return;
             }
 
             *eng.last_audio.lock() = Some(trimmed.samples.clone());
+            eng.process(seq, t_total, trimmed.samples, audio_secs, stop_ms, None, true).await;
+        });
+    }
 
-            let t_enc = Instant::now();
-            let (flac, wav) = match (vad::encode_flac(&trimmed.samples), vad::encode_wav(&trimmed.samples)) {
-                (Ok(f), Ok(w)) => (f, w),
-                (Err(e), _) | (_, Err(e)) => {
-                    eng.fail(&format!("خطای فشرده‌سازی صدا: {e}"));
-                    return;
-                }
-            };
-            let encode_ms = t_enc.elapsed().as_millis() as u64;
-            let bytes = flac.len();
-            let audio_payload = Audio { flac, wav, secs: trim_secs };
+    /// Re-runs a dictation whose transcription failed (audio was saved to disk).
+    /// Result goes to the clipboard (never auto-pasted: the user is in the settings window / tray).
+    pub fn retry_entry(self: &Arc<Self>, id: u64) -> Result<(), String> {
+        let samples = read_failed_audio(&self.data_dir, id).ok_or_else(|| {
+            if self.settings.get().ui_lang == "en" {
+                "Saved audio for this item no longer exists".to_string()
+            } else {
+                "صدای ذخیره‌شدهٔ این مورد دیگر وجود ندارد".to_string()
+            }
+        })?;
+        {
+            let mut p = self.phase.lock();
+            if *p != Phase::Idle {
+                return Err(if self.settings.get().ui_lang == "en" {
+                    "Busy — finish the current dictation first".into()
+                } else {
+                    "در حال ضبط/پردازش هستیم — کمی بعد دوباره امتحان کنید".into()
+                });
+            }
+            *p = Phase::Processing;
+        }
+        hotkey::set_busy(true);
+        let seq = self.job_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.pill_seq.fetch_add(1, Ordering::SeqCst);
+        overlay::emit_state(&self.app, "processing", None);
+        overlay::show(&self.app);
+        let secs = samples.len() as f32 / audio::TARGET_RATE as f32;
+        *self.last_audio.lock() = Some(samples.clone());
+        let eng = self.clone();
+        tauri::async_runtime::spawn(async move {
+            eng.process(seq, Instant::now(), samples, secs, 0, Some(id), false).await;
+        });
+        Ok(())
+    }
 
-            if eng.is_cancelled(seq) {
-                eng.finish_idle();
+    /// Most recent history entry that failed and still has its audio on disk.
+    pub fn last_failed_id(&self) -> Option<u64> {
+        self.history
+            .list()
+            .into_iter()
+            .find(|e| e.error.is_some() && failed_audio_path(&self.data_dir, e.id).exists())
+            .map(|e| e.id)
+    }
+
+    /// Encode → transcribe (with backup model + offline fallback) → normalize → clipboard/paste → history.
+    #[allow(clippy::too_many_arguments)]
+    async fn process(
+        self: &Arc<Self>,
+        seq: u64,
+        t_total: Instant,
+        samples: Vec<f32>,
+        audio_secs: f32,
+        stop_ms: u64,
+        retry_of: Option<u64>,
+        allow_paste: bool,
+    ) {
+        let s = self.settings.get();
+        let trim_secs = samples.len() as f32 / audio::TARGET_RATE as f32;
+
+        let t_enc = Instant::now();
+        let (flac, wav) = match (vad::encode_flac(&samples), vad::encode_wav(&samples)) {
+            (Ok(f), Ok(w)) => (f, w),
+            (Err(e), _) | (_, Err(e)) => {
+                self.fail_job(seq, &format!("خطای فشرده‌سازی صدا: {e}"), false);
                 return;
             }
+        };
+        let encode_ms = t_enc.elapsed().as_millis() as u64;
+        let bytes = flac.len();
+        let audio_payload = Audio { flac, wav, secs: trim_secs };
 
-            // Transcribe with primary provider, falling back to offline on network failure
-            let mut used_fallback = false;
-            let transcript_res = if s.provider == "local" {
-                local::transcribe(&eng.app, &eng.data_dir, &s, &s.local_model, &trimmed.samples)
-                    .await
-                    .map_err(ProviderError::Api)
+        if self.is_cancelled(seq) {
+            return;
+        }
+
+        let mut used_fallback = false;
+        let transcript_res = if s.provider == "local" {
+            local::transcribe(&self.app, &self.data_dir, &s, &s.local_model, &samples)
+                .await
+                .map_err(ProviderError::Api)
+        } else {
+            let (model, kind) = if s.provider == "openrouter" {
+                (s.openrouter_model.as_str(), s.openrouter_kind.as_str())
             } else {
-                let (model, kind) = if s.provider == "openrouter" {
-                    (s.openrouter_model.as_str(), s.openrouter_kind.as_str())
-                } else {
-                    (s.openai_model.as_str(), "transcription")
-                };
-                match providers::transcribe(&eng.net, &s, &s.provider, model, kind, &audio_payload).await {
-                    Ok(tr) => Ok(tr),
-                    Err(e) => {
-                        let can_fallback = s.fallback_offline
-                            && matches!(e, ProviderError::Network(_) | ProviderError::Transient(_))
-                            && local::is_ready(&eng.app, &eng.data_dir, &s.local_model);
-                        if can_fallback {
-                            log::warn!("online failed ({e}), falling back to local {}", s.local_model);
-                            let fb_lbl = if s.ui_lang == "en" { "Offline mode…" } else { "حالت آفلاین…" };
-                            overlay::emit_state(&eng.app, "processing", Some(fb_lbl));
-                            used_fallback = true;
-                            local::transcribe(&eng.app, &eng.data_dir, &s, &s.local_model, &trimmed.samples)
-                                .await
-                                .map_err(ProviderError::Api)
-                        } else {
-                            Err(e)
-                        }
+                (s.openai_model.as_str(), "transcription")
+            };
+            let mut res = providers::transcribe(&self.net, &s, &s.provider, model, kind, &audio_payload).await;
+
+            // Upstream provider trouble (429 / 502 / empty response) → try a backup online model once.
+            if let Err(ProviderError::Transient(e)) = &res {
+                if let Some((bm, bk)) = backup_model(&s.provider, model) {
+                    if !self.is_cancelled(seq) {
+                        log::warn!("{model} failed ({e}), trying backup model {bm}");
+                        let lbl = if s.ui_lang == "en" { "Trying backup model…" } else { "امتحان با مدل پشتیبان…" };
+                        overlay::emit_state(&self.app, "processing", Some(lbl));
+                        res = providers::transcribe(&self.net, &s, &s.provider, bm, bk, &audio_payload).await;
                     }
                 }
-            };
-
-            if eng.is_cancelled(seq) {
-                eng.finish_idle();
-                return;
             }
 
-            let tr = match transcript_res {
-                Ok(tr) => tr,
+            match res {
+                Ok(tr) => Ok(tr),
                 Err(e) => {
-                    eng.fail(&e.to_string());
-                    return;
+                    let can_fallback = s.fallback_offline
+                        && matches!(e, ProviderError::Network(_) | ProviderError::Transient(_))
+                        && local::is_ready(&self.app, &self.data_dir, &s.local_model)
+                        && !self.is_cancelled(seq);
+                    if can_fallback {
+                        log::warn!("online failed ({e}), falling back to local {}", s.local_model);
+                        let fb_lbl = if s.ui_lang == "en" { "Offline mode…" } else { "حالت آفلاین…" };
+                        overlay::emit_state(&self.app, "processing", Some(fb_lbl));
+                        used_fallback = true;
+                        local::transcribe(&self.app, &self.data_dir, &s, &s.local_model, &samples)
+                            .await
+                            .map_err(ProviderError::Api)
+                    } else {
+                        Err(e)
+                    }
                 }
-            };
+            }
+        };
 
-            let raw_text = tr.text.trim().to_string();
-            if raw_text.is_empty() {
-                log::warn!("provider returned empty transcript ({}/{})", tr.provider, tr.model);
-                eng.finish_idle();
+        if self.is_cancelled(seq) {
+            return;
+        }
+
+        let tr = match transcript_res {
+            Ok(tr) => tr,
+            Err(e) => {
+                let msg = e.to_string();
+                // Never lose the user's voice: keep the audio so it can be retried later.
+                let id = retry_of.unwrap_or_else(new_entry_id);
+                let saved = save_failed_audio(&self.data_dir, id, &samples);
+                if retry_of.is_some() {
+                    self.history.update(id, |en| en.error = Some(msg.clone()));
+                } else {
+                    let (provider, model) = match s.provider.as_str() {
+                        "openrouter" => (s.provider.clone(), s.openrouter_model.clone()),
+                        "openai" => (s.provider.clone(), s.openai_model.clone()),
+                        _ => (s.provider.clone(), s.local_model.clone()),
+                    };
+                    self.history.add(Entry {
+                        id,
+                        ts: chrono::Local::now().format("%H:%M:%S").to_string(),
+                        provider,
+                        model,
+                        error: Some(msg.clone()),
+                        timings: Timings { audio_secs, trim_secs, bytes, ..Default::default() },
+                        ..Default::default()
+                    });
+                }
+                self.prune_failed_audio();
+                let _ = self.app.emit("history-changed", ());
+                self.fail_job(seq, &msg, saved);
                 return;
             }
+        };
 
-            // Optional LLM cleanup
-            let mut text = raw_text.clone();
-            let mut cleanup_ms = 0u64;
-            if s.cleanup_enabled && !used_fallback {
-                let t_c = Instant::now();
-                match providers::cleanup(&eng.net, &s, &text).await {
-                    Ok(cleaned) => text = cleaned,
-                    Err(e) => log::warn!("cleanup skipped: {e}"),
-                }
-                cleanup_ms = t_c.elapsed().as_millis() as u64;
+        let raw_text = tr.text.trim().to_string();
+        if raw_text.is_empty() {
+            log::warn!("provider returned empty transcript ({}/{})", tr.provider, tr.model);
+            self.finish_job_idle(seq);
+            return;
+        }
+
+        // Optional LLM cleanup
+        let mut text = raw_text.clone();
+        let mut cleanup_ms = 0u64;
+        if s.cleanup_enabled && !used_fallback {
+            let t_c = Instant::now();
+            match providers::cleanup(&self.net, &s, &text).await {
+                Ok(cleaned) => text = cleaned,
+                Err(e) => log::warn!("cleanup skipped: {e}"),
             }
+            cleanup_ms = t_c.elapsed().as_millis() as u64;
+        }
 
-            // Persian normalization + RTL mark
-            text = normalize::normalize(&text, &s.digits);
-            if s.fix_rtl {
-                text = normalize::fix_rtl(&text);
+        // Persian normalization + RTL mark
+        text = normalize::normalize(&text, &s.digits);
+        if s.fix_rtl {
+            text = normalize::fix_rtl(&text);
+        }
+
+        if self.is_cancelled(seq) {
+            return;
+        }
+
+        // Clipboard + Auto-paste
+        let t_paste = Instant::now();
+        if let Err(e) = paste::set_clipboard(&text) {
+            log::error!("clipboard error: {e}");
+        }
+        let pasted = allow_paste && s.auto_paste;
+        if pasted {
+            // small yield so clipboard settles before Cmd+V (helps Electron/Telegram)
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            if let Err(e) = paste::paste() {
+                log::error!("paste error: {e}");
             }
+        }
+        let paste_ms = t_paste.elapsed().as_millis() as u64;
+        let total_ms = t_total.elapsed().as_millis() as u64;
 
-            if eng.is_cancelled(seq) {
-                eng.finish_idle();
-                return;
-            }
+        log::info!(
+            "TIMINGS | audio={audio_secs:.2}s trimmed={trim_secs:.2}s ({bytes}B) | stop={stop_ms}ms enc={encode_ms}ms req={}ms model={:?}ms clean={cleanup_ms}ms paste={paste_ms}ms | TOTAL={total_ms}ms | {}/{} via {}{}",
+            tr.request_ms, tr.model_ms, tr.provider, tr.model, tr.route,
+            if retry_of.is_some() { " (retry)" } else { "" }
+        );
 
-            // Clipboard + Auto-paste
-            let t_paste = Instant::now();
-            if let Err(e) = paste::set_clipboard(&text) {
-                log::error!("clipboard error: {e}");
-            }
-            if s.auto_paste {
-                // small yield so clipboard settles before Cmd+V (helps Electron/Telegram)
-                tokio::time::sleep(Duration::from_millis(45)).await;
-                if let Err(e) = paste::paste() {
-                    log::error!("paste error: {e}");
-                }
-            }
-            let paste_ms = t_paste.elapsed().as_millis() as u64;
-            let total_ms = t_total.elapsed().as_millis() as u64;
+        let entry = Entry {
+            id: retry_of.unwrap_or_else(new_entry_id),
+            ts: chrono::Local::now().format("%H:%M:%S").to_string(),
+            text: text.clone(),
+            raw: raw_text,
+            provider: tr.provider,
+            model: tr.model,
+            route: tr.route,
+            cost_usd: tr.cost_usd,
+            fallback: used_fallback,
+            error: None,
+            timings: Timings {
+                audio_secs,
+                trim_secs,
+                stop_ms,
+                encode_ms,
+                request_ms: tr.request_ms,
+                model_ms: tr.model_ms,
+                cleanup_ms,
+                paste_ms,
+                total_ms,
+                bytes,
+            },
+        };
+        if let Some(id) = retry_of {
+            self.history.replace(id, entry.clone());
+            let _ = std::fs::remove_file(failed_audio_path(&self.data_dir, id));
+            let _ = self.app.emit("history-changed", ());
+        } else {
+            self.history.add(entry.clone());
+            self.prune_failed_audio();
+            let _ = self.app.emit("history-updated", &entry);
+        }
 
-            log::info!(
-                "TIMINGS | audio={audio_secs:.2}s trimmed={trim_secs:.2}s ({bytes}B) | stop={stop_ms}ms enc={encode_ms}ms req={}ms model={:?}ms clean={cleanup_ms}ms paste={paste_ms}ms | TOTAL={total_ms}ms | {}/{} via {}",
-                tr.request_ms, tr.model_ms, tr.provider, tr.model, tr.route
-            );
-
-            let entry = Entry {
-                id: seq,
-                ts: chrono::Local::now().format("%H:%M:%S").to_string(),
-                text: text.clone(),
-                raw: raw_text,
-                provider: tr.provider,
-                model: tr.model,
-                route: tr.route,
-                cost_usd: tr.cost_usd,
-                fallback: used_fallback,
-                timings: Timings {
-                    audio_secs,
-                    trim_secs,
-                    stop_ms,
-                    encode_ms,
-                    request_ms: tr.request_ms,
-                    model_ms: tr.model_ms,
-                    cleanup_ms,
-                    paste_ms,
-                    total_ms,
-                    bytes,
-                },
-            };
-            eng.history.add(entry.clone());
-            let _ = eng.app.emit("history-updated", &entry);
-
-            // Show brief checkmark on pill, then hide
-            *eng.phase.lock() = Phase::Idle;
-            hotkey::set_busy(false);
-            let pseq = eng.pill_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            overlay::emit_state(&eng.app, "done", Some(&format!("{:.1}s", total_ms as f32 / 1000.0)));
-            tokio::time::sleep(Duration::from_millis(650)).await;
-            if eng.pill_seq.load(Ordering::SeqCst) == pseq && *eng.phase.lock() == Phase::Idle {
-                overlay::emit_state(&eng.app, "idle", None);
-                overlay::hide(&eng.app);
-            }
-        });
+        if !self.owns(seq) {
+            return;
+        }
+        // Show brief checkmark on pill, then hide
+        *self.phase.lock() = Phase::Idle;
+        hotkey::set_busy(false);
+        let pseq = self.pill_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        overlay::emit_done(&self.app, &format!("{:.1}s", total_ms as f32 / 1000.0), !pasted);
+        tokio::time::sleep(Duration::from_millis(if pasted { 900 } else { 1600 })).await;
+        if self.pill_seq.load(Ordering::SeqCst) == pseq && *self.phase.lock() == Phase::Idle {
+            overlay::emit_state(&self.app, "idle", None);
+            overlay::hide(&self.app);
+        }
     }
 
     fn is_cancelled(&self, seq: u64) -> bool {
         self.cancelled_seq.load(Ordering::SeqCst) >= seq
     }
 
-    fn finish_idle(&self) {
+    /// True while job `seq` is still the one the UI/phase belong to. A job that was cancelled
+    /// (Esc) and then superseded by a new recording must never reset phase or hide the pill.
+    fn owns(&self, seq: u64) -> bool {
+        !self.is_cancelled(seq)
+            && self.job_seq.load(Ordering::SeqCst) == seq
+            && *self.phase.lock() == Phase::Processing
+    }
+
+    fn finish_job_idle(&self, seq: u64) {
+        if !self.owns(seq) {
+            return;
+        }
         self.pill_seq.fetch_add(1, Ordering::SeqCst);
         *self.phase.lock() = Phase::Idle;
         hotkey::set_busy(false);
@@ -471,29 +587,50 @@ impl Engine {
         overlay::hide(&self.app);
     }
 
-    fn fail(self: &Arc<Self>, msg: &str) {
+    fn fail_job(self: &Arc<Self>, seq: u64, msg: &str, saved: bool) {
         log::error!("dictation error: {msg}");
+        if !self.owns(seq) {
+            return;
+        }
         *self.phase.lock() = Phase::Idle;
         hotkey::set_busy(false);
         self.set_tray_recording(false);
         if self.settings.get().sounds {
             sounds::play(Sound::Error);
         }
-        self.show_pill_error(msg);
+        self.show_pill_error(msg, saved);
     }
 
-    fn show_pill_error(self: &Arc<Self>, msg: &str) {
+    fn show_pill_error(self: &Arc<Self>, msg: &str, saved: bool) {
         let pseq = self.pill_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        overlay::emit_state(&self.app, "error", Some(msg));
+        overlay::emit_error(&self.app, msg, saved);
         overlay::show(&self.app);
         let eng = self.clone();
+        let ms = if saved { 4500 } else { 2500 };
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(2500)).await;
+            tokio::time::sleep(Duration::from_millis(ms)).await;
             if eng.pill_seq.load(Ordering::SeqCst) == pseq && *eng.phase.lock() == Phase::Idle {
                 overlay::emit_state(&eng.app, "idle", None);
                 overlay::hide(&eng.app);
             }
         });
+    }
+
+    /// Deletes saved failed-audio files whose history entry is gone (cleared / rotated out).
+    fn prune_failed_audio(&self) {
+        let keep: std::collections::HashSet<u64> = self.history.list().iter().map(|e| e.id).collect();
+        if let Ok(rd) = std::fs::read_dir(failed_dir(&self.data_dir)) {
+            for f in rd.flatten() {
+                let id = f.path().file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok());
+                if id.map(|id| !keep.contains(&id)).unwrap_or(true) {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+        }
+    }
+
+    pub fn clear_failed_audio(&self) {
+        let _ = std::fs::remove_dir_all(failed_dir(&self.data_dir));
     }
 
     fn set_tray_recording(&self, recording: bool) {
@@ -582,4 +719,56 @@ impl Engine {
         }
         Ok(out)
     }
+}
+
+/// Unique, restart-safe history id (ms since epoch). The old per-run counter restarted at 1.
+fn new_entry_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let mut prev = LAST.load(Ordering::SeqCst);
+    loop {
+        let next = now.max(prev + 1);
+        match LAST.compare_exchange(prev, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(p) => prev = p,
+        }
+    }
+}
+
+/// Backup online model used when the primary one has upstream trouble (429/502).
+fn backup_model(provider: &str, primary: &str) -> Option<(&'static str, &'static str)> {
+    if provider != "openrouter" {
+        return None;
+    }
+    if primary != "google/gemini-3.5-flash-lite" {
+        Some(("google/gemini-3.5-flash-lite", "chat"))
+    } else {
+        Some(("google/gemini-3.8-flash", "chat"))
+    }
+}
+
+fn failed_dir(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("failed")
+}
+
+fn failed_audio_path(data_dir: &std::path::Path, id: u64) -> PathBuf {
+    failed_dir(data_dir).join(format!("{id}.wav"))
+}
+
+fn save_failed_audio(data_dir: &std::path::Path, id: u64, samples: &[f32]) -> bool {
+    let dir = failed_dir(data_dir);
+    let ok = std::fs::create_dir_all(&dir).is_ok()
+        && vad::encode_wav(samples)
+            .ok()
+            .map(|b| std::fs::write(failed_audio_path(data_dir, id), b).is_ok())
+            .unwrap_or(false);
+    if !ok {
+        log::error!("could not save failed audio {id}");
+    }
+    ok
+}
+
+fn read_failed_audio(data_dir: &std::path::Path, id: u64) -> Option<Vec<f32>> {
+    let r = hound::WavReader::open(failed_audio_path(data_dir, id)).ok()?;
+    Some(r.into_samples::<i16>().filter_map(|s| s.ok()).map(|s| s as f32 / 32768.0).collect())
 }

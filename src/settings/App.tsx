@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   checkAccessibilityPermission,
   requestAccessibilityPermission,
@@ -187,6 +188,8 @@ export function App() {
   // History
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [retryingId, setRetryingId] = useState<number | null>(null);
+  const [retryErr, setRetryErr] = useState<Record<number, string>>({});
 
   // Compare
   const [compareRec, setCompareRec] = useState(false);
@@ -255,9 +258,29 @@ export function App() {
     }
   }, [refreshPerms]);
 
+  // The settings window is only hidden on close, so React keeps running for the whole app
+  // lifetime. Track visibility and skip background polling while hidden — listing microphones
+  // runs on the audio thread and could delay the start of a dictation.
+  const visibleRef = useRef(true);
+  useEffect(() => {
+    const win = getCurrentWindow();
+    const check = () => win.isVisible().then((v) => (visibleRef.current = v)).catch(() => {});
+    check();
+    const onFocus = () => {
+      visibleRef.current = true;
+    };
+    window.addEventListener("focus", onFocus);
+    const tmr = setInterval(check, 2000);
+    return () => {
+      clearInterval(tmr);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
+
   useEffect(() => {
     refreshAll();
     const timer = setInterval(async () => {
+      if (!visibleRef.current) return;
       const [st, list] = await Promise.all([
         invoke<any>("get_status").catch(() => null),
         invoke<string[]>("list_microphones").catch(() => null),
@@ -282,6 +305,7 @@ export function App() {
   useEffect(() => {
     if (tab !== "general") return;
     const tmr = setInterval(async () => {
+      if (!visibleRef.current) return;
       const m = await invoke<{ level: number; open: boolean }>("get_mic_level").catch(() => null);
       if (m) setMicLevel(m.open ? m.level : 0);
     }, 120);
@@ -340,11 +364,15 @@ export function App() {
     const u4 = listen("perms-changed", () => {
       refreshPerms(platformRef.current);
     });
+    const u5 = listen("history-changed", () => {
+      invoke<HistoryEntry[]>("get_history").then(setHistory).catch(() => {});
+    });
     return () => {
       u1.then((f) => f());
       u2.then((f) => f());
       u3.then((f) => f());
       u4.then((f) => f());
+      u5.then((f) => f());
     };
   }, [refreshPerms, update]);
 
@@ -1587,8 +1615,15 @@ export function App() {
                 </div>
               ) : (
                 history.map((h) => (
-                  <div key={`${h.id}-${h.ts}`} className="history-item">
-                    <div className="history-text">{h.text}</div>
+                  <div key={`${h.id}-${h.ts}`} className={`history-item ${h.error ? "failed" : ""}`}>
+                    {h.error ? (
+                      <div className="history-error">
+                        <span className="badge badge-warn">{s.failedBadge}</span> <span>{h.error}</span>
+                        {retryErr[h.id] && <div className="history-retry-err">{retryErr[h.id]}</div>}
+                      </div>
+                    ) : (
+                      <div className="history-text">{h.text}</div>
+                    )}
                     <div className="history-meta">
                       <div className="flex-row" style={{ flexWrap: "wrap" }}>
                         <span>{h.ts}</span>
@@ -1603,6 +1638,25 @@ export function App() {
                         </span>
                         {h.fallback && <span className="badge badge-warn">{s.offlineOpt}</span>}
                       </div>
+                      {h.error ? (
+                      <button
+                        className="btn btn-primary btn-sm"
+                        disabled={retryingId === h.id}
+                        onClick={async () => {
+                          setRetryingId(h.id);
+                          setRetryErr((m) => ({ ...m, [h.id]: "" }));
+                          try {
+                            await invoke("retry_history_entry", { id: h.id });
+                          } catch (e: any) {
+                            setRetryErr((m) => ({ ...m, [h.id]: String(e) }));
+                          } finally {
+                            setTimeout(() => setRetryingId(null), 1500);
+                          }
+                        }}
+                      >
+                        {retryingId === h.id ? s.retrying : s.retry}
+                      </button>
+                      ) : (
                       <button
                         className="btn btn-sm"
                         onClick={async () => {
@@ -1613,6 +1667,7 @@ export function App() {
                       >
                         {copiedId === h.id ? s.copied : s.copy}
                       </button>
+                      )}
                     </div>
                   </div>
                 ))

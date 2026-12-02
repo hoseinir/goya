@@ -90,10 +90,11 @@ body,
 }
 
 .pill {
-  height: 44px;
+  min-height: 44px;
+  max-height: 58px;
   min-width: 170px;
   max-width: 372px;
-  padding: 0 16px;
+  padding: 6px 16px;
   border-radius: 999px;
   background: var(--pill-bg);
   border: 1px solid var(--pill-border);
@@ -199,4 +200,23 @@ body,
   color: #f87171;
   font-size: 14px;
   font-weight: 700;
+}
+
+.text-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.sub {
+  font-size: 10.5px;
+  color: var(--pill-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill.error .sub {
+  color: rgba(254, 205, 211, 0.85);
 }

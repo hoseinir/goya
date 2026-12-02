@@ -181,11 +181,17 @@ export const STRINGS = {
     pasteLbl: "پیست:",
     copied: "کپی شد ✓",
     copy: "کپی",
+    retry: "تلاش دوباره",
+    retrying: "در حال ارسال…",
+    failedBadge: "ناموفق",
 
     // Pill
     pillProcessing: "در حال تبدیل…",
     pillDone: "انجام شد",
     pillError: "خطا",
+    pillEsc: "Esc برای لغو",
+    pillSaved: "صدا ذخیره شد — از منوی گویا یا تاریخچه دوباره امتحان کنید",
+    pillCopied: "کپی شد",
   },
   en: {
     brandMark: "G",
@@ -358,11 +364,17 @@ export const STRINGS = {
     pasteLbl: "Paste:",
     copied: "Copied ✓",
     copy: "Copy",
+    retry: "Retry",
+    retrying: "Sending…",
+    failedBadge: "Failed",
 
     // Pill
     pillProcessing: "Transcribing…",
     pillDone: "Done",
     pillError: "Error",
+    pillEsc: "Esc to cancel",
+    pillSaved: "Audio saved — retry from the Goya menu or History",
+    pillCopied: "Copied",
   },
 };
 

@@ -12,6 +12,9 @@ const BAR_WEIGHTS = [0.44, 0.74, 1.0, 0.84, 0.95, 0.68, 0.46];
 export function Pill() {
   const [mode, setMode] = useState<PillMode>("idle");
   const [detail, setDetail] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [procSecs, setProcSecs] = useState(0);
   const [secs, setSecs] = useState(0);
   const [lang, setLang] = useState<UiLang>("fa");
   const [theme, setTheme] = useState<ThemeId>("glass-indigo");
@@ -31,9 +34,13 @@ export function Pill() {
       })
       .catch(() => {});
 
-    const u1 = listen<{ state: PillMode; detail: string }>("pill-state", (e) => {
+    const u1 = listen<{ state: PillMode; detail: string; copied?: boolean; saved?: boolean }>(
+      "pill-state",
+      (e) => {
       setMode(e.payload.state);
       setDetail(e.payload.detail || "");
+      setCopied(!!e.payload.copied);
+      setSaved(!!e.payload.saved);
       if (e.payload.state === "recording") {
         setSecs(0);
         targetLevelRef.current = 0;
@@ -41,7 +48,8 @@ export function Pill() {
         barValsRef.current = BAR_WEIGHTS.map(() => 0);
         lastMeterTsRef.current = performance.now();
       }
-    });
+      },
+    );
     const u2 = listen<{ level: number; secs: number }>("pill-meter", (e) => {
       targetLevelRef.current = Math.max(0, Math.min(1, Number(e.payload.level) || 0));
       lastMeterTsRef.current = performance.now();
@@ -111,13 +119,22 @@ export function Pill() {
     document.documentElement.lang = lang;
   }, [theme, lang]);
 
+  // Elapsed time while transcribing, so a slow request is visible instead of a silent spinner
+  useEffect(() => {
+    if (mode !== "processing") return;
+    const start = performance.now();
+    setProcSecs(0);
+    const tmr = setInterval(() => setProcSecs((performance.now() - start) / 1000), 100);
+    return () => clearInterval(tmr);
+  }, [mode]);
+
   // Safety auto-dismiss so error/done pills can never remain stuck on screen
   useEffect(() => {
     if (mode !== "error" && mode !== "done") return;
-    const ms = mode === "error" ? 2800 : 1200;
+    const ms = mode === "error" ? (saved ? 4800 : 2800) : copied ? 1900 : 1200;
     const tmr = setTimeout(() => setMode("idle"), ms);
     return () => clearTimeout(tmr);
-  }, [mode, detail]);
+  }, [mode, detail, saved, copied]);
 
   const fmtTime = (s: number) => {
     const m = Math.floor(s / 60);
@@ -152,24 +169,33 @@ export function Pill() {
         {mode === "processing" && (
           <>
             <span className="spinner" />
-            <span className="label">{detail || s.pillProcessing}</span>
+            <span className="text-col">
+              <span className="label">{detail || s.pillProcessing}</span>
+              {procSecs > 3 && <span className="sub">{s.pillEsc}</span>}
+            </span>
+            {procSecs >= 1 && <span className="timer">{procSecs.toFixed(1)}s</span>}
           </>
         )}
 
         {mode === "done" && (
           <>
             <span className="check">✓</span>
-            <span className="label">
-              {s.pillDone} {detail ? `(${detail})` : ""}
+            <span className="text-col">
+              <span className="label">{s.pillDone}</span>
+              {copied && <span className="sub">{s.pillCopied}</span>}
             </span>
+            {detail && <span className="timer">{detail}</span>}
           </>
         )}
 
         {mode === "error" && (
           <>
             <span className="err-icon">!</span>
-            <span className="label" title={detail}>
-              {detail || s.pillError}
+            <span className="text-col">
+              <span className="label" title={detail}>
+                {detail || s.pillError}
+              </span>
+              {saved && <span className="sub">{s.pillSaved}</span>}
             </span>
           </>
         )}

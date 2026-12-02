@@ -33,6 +33,8 @@ pub struct Entry {
     pub route: String,
     pub cost_usd: Option<f64>,
     pub fallback: bool,
+    /// Set when transcription failed; the audio is kept in `failed/<id>.wav` for retry.
+    pub error: Option<String>,
     pub timings: Timings,
 }
 
@@ -55,7 +57,31 @@ impl History {
         let mut items = self.items.lock();
         items.insert(0, e);
         items.truncate(MAX);
-        let _ = std::fs::write(&self.path, serde_json::to_string(&*items).unwrap_or_default());
+        self.save(&items);
+    }
+
+    /// Mutates one entry in place (by id) and persists.
+    pub fn update(&self, id: u64, f: impl FnOnce(&mut Entry)) {
+        let mut items = self.items.lock();
+        if let Some(e) = items.iter_mut().find(|e| e.id == id) {
+            f(e);
+        }
+        self.save(&items);
+    }
+
+    /// Replaces an entry (e.g. a failed one after a successful retry), keeping its position.
+    pub fn replace(&self, id: u64, entry: Entry) {
+        let mut items = self.items.lock();
+        match items.iter().position(|e| e.id == id) {
+            Some(i) => items[i] = entry,
+            None => items.insert(0, entry),
+        }
+        items.truncate(MAX);
+        self.save(&items);
+    }
+
+    fn save(&self, items: &[Entry]) {
+        let _ = std::fs::write(&self.path, serde_json::to_string(items).unwrap_or_default());
     }
 
     pub fn list(&self) -> Vec<Entry> {

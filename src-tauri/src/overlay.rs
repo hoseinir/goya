@@ -229,8 +229,26 @@ pub fn emit_state(app: &AppHandle, state: &str, detail: Option<&str>) {
     );
 }
 
-pub fn emit_meter(app: &AppHandle, level: f32, secs: f32) {
+/// Error state; `saved` = the audio was kept and can be retried (tray menu / history).
+pub fn emit_error(app: &AppHandle, msg: &str, saved: bool) {
     let _ = app.emit(
+        "pill-state",
+        serde_json::json!({ "state": "error", "detail": msg, "saved": saved }),
+    );
+}
+
+/// Done state; `copied` = text is on the clipboard, not pasted.
+pub fn emit_done(app: &AppHandle, secs_label: &str, copied: bool) {
+    let _ = app.emit(
+        "pill-state",
+        serde_json::json!({ "state": "done", "detail": secs_label, "copied": copied }),
+    );
+}
+
+pub fn emit_meter(app: &AppHandle, level: f32, secs: f32) {
+    // Only the pill needs the 40 fps meter; broadcasting woke the hidden settings webview too.
+    let _ = app.emit_to(
+        "pill",
         "pill-meter",
         serde_json::json!({
             "level": level,

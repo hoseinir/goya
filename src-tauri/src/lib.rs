@@ -224,6 +224,12 @@ fn get_history(st: State<AppState>) -> Vec<Entry> {
 #[tauri::command]
 fn clear_history(st: State<AppState>) {
     st.engine.history.clear();
+    st.engine.clear_failed_audio();
+}
+
+#[tauri::command]
+fn retry_history_entry(st: State<AppState>, id: u64) -> Result<(), String> {
+    st.engine.retry_entry(id)
 }
 
 #[tauri::command]
@@ -529,8 +535,9 @@ pub fn run() {
 
             // Tray icon + menu
             let open_item = MenuItem::with_id(app, "open", "تنظیمات گویا…", true, None::<&str>)?;
+            let retry_item = MenuItem::with_id(app, "retry", "تلاش دوباره برای آخرین ضبط ناموفق", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "خروج", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&open_item, &retry_item, &quit_item])?;
 
             #[cfg(target_os = "macos")]
             let tray_img = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
@@ -544,6 +551,19 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "open" => show_settings(app),
+                    "retry" => {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            let eng = st.engine.clone();
+                            match eng.last_failed_id() {
+                                Some(id) => {
+                                    if let Err(e) = eng.retry_entry(id) {
+                                        log::warn!("tray retry: {e}");
+                                    }
+                                }
+                                None => log::info!("tray retry: nothing to retry"),
+                            }
+                        }
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -610,6 +630,7 @@ pub fn run() {
             detect_proxies,
             get_history,
             clear_history,
+            retry_history_entry,
             copy_text,
             has_last_audio,
             compare_start_record,

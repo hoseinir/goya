@@ -104,7 +104,8 @@ pub fn find_whisper_cli(app: &AppHandle, data_dir: &Path) -> Option<PathBuf> {
     candidates.push(data_dir.join("bin").join(bin_name));
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         candidates.push(PathBuf::from(&home).join(".local/bin").join(bin_name));
-        candidates.push(PathBuf::from(&home).join("Projects/goya/src-tauri/resources/bin").join(bin_name));
+        #[cfg(debug_assertions)]
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/bin").join(bin_name));
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -260,7 +261,10 @@ pub async fn transcribe(
         .ok_or(format!("مدل آفلاین {model_id} دانلود نشده است"))?;
 
     let wav_bytes = vad::encode_wav(samples_16k).map_err(|e| e.to_string())?;
-    let tmp_wav = std::env::temp_dir().join(format!("goya-{}.wav", std::process::id()));
+    // Unique per call: the Compare page runs several local models in parallel.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let tmp_wav = std::env::temp_dir().join(format!("goya-{}-{n}.wav", std::process::id()));
     std::fs::write(&tmp_wav, wav_bytes).map_err(|e| e.to_string())?;
     let tmp_wav_c = tmp_wav.clone();
 
