@@ -6,18 +6,8 @@ import { t } from "../i18n";
 
 type PillMode = "idle" | "recording" | "processing" | "done" | "error";
 
-// 9 symmetrical bars radiating from center (index 4 = live instantaneous voice energy)
-const BAR_META = [
-  { delay: 4, weight: 0.42 },
-  { delay: 3, weight: 0.64 },
-  { delay: 2, weight: 0.84 },
-  { delay: 1, weight: 0.96 },
-  { delay: 0, weight: 1.0 },
-  { delay: 1, weight: 0.96 },
-  { delay: 2, weight: 0.84 },
-  { delay: 3, weight: 0.64 },
-  { delay: 4, weight: 0.42 },
-];
+// Minimal 7-bar organic silhouette (fluid, graceful dance driven sensitively by voice energy)
+const BAR_WEIGHTS = [0.44, 0.74, 1.0, 0.84, 0.95, 0.68, 0.46];
 
 export function Pill() {
   const [mode, setMode] = useState<PillMode>("idle");
@@ -27,9 +17,10 @@ export function Pill() {
   const [theme, setTheme] = useState<ThemeId>("glass-indigo");
 
   const barRefs = useRef<(HTMLSpanElement | null)[]>([]);
-  // 5-slot real-time energy ring (index 0 = newest) fed at ~40fps from Rust audio thread
-  const historyRef = useRef<number[]>([0, 0, 0, 0, 0]);
-  const displayRef = useRef<number[]>(BAR_META.map(() => 0));
+  const targetLevelRef = useRef<number>(0);
+  const smoothLevelRef = useRef<number>(0);
+  const barValsRef = useRef<number[]>(BAR_WEIGHTS.map(() => 0));
+  const phaseRef = useRef<number>(0);
   const lastMeterTsRef = useRef<number>(0);
 
   useEffect(() => {
@@ -45,20 +36,14 @@ export function Pill() {
       setDetail(e.payload.detail || "");
       if (e.payload.state === "recording") {
         setSecs(0);
-        historyRef.current = [0, 0, 0, 0, 0];
-        displayRef.current = BAR_META.map(() => 0);
+        targetLevelRef.current = 0;
+        smoothLevelRef.current = 0;
+        barValsRef.current = BAR_WEIGHTS.map(() => 0);
         lastMeterTsRef.current = performance.now();
       }
     });
     const u2 = listen<{ level: number; secs: number }>("pill-meter", (e) => {
-      const lvl = Math.max(0, Math.min(1, Number(e.payload.level) || 0));
-      const h = historyRef.current;
-      // Shift outward from center so every spoken syllable ripples symmetrically
-      h[4] = h[3];
-      h[3] = h[2];
-      h[2] = h[1];
-      h[1] = h[0];
-      h[0] = lvl;
+      targetLevelRef.current = Math.max(0, Math.min(1, Number(e.payload.level) || 0));
       lastMeterTsRef.current = performance.now();
       setSecs(Math.floor(e.payload.secs));
     });
@@ -73,27 +58,45 @@ export function Pill() {
     };
   }, []);
 
-  // 60fps GPU-composited bar interpolation directly synced with real mic energy (zero React re-renders)
+  // Silky 60fps minimal organic dance: gently breathes when quiet, fluidly blooms with voice
   useEffect(() => {
     if (mode !== "recording") return;
     let raf = 0;
-    const minScale = 4 / 22; // crisp 4px resting dots when silent
-    const frame = () => {
-      const stale = performance.now() - lastMeterTsRef.current > 120;
-      const h = historyRef.current;
-      const d = displayRef.current;
-      for (let i = 0; i < BAR_META.length; i++) {
-        const meta = BAR_META[i];
-        const target = stale ? 0 : h[meta.delay] * meta.weight;
-        // Snappy attack when voice rises, smooth organic fall when pausing
-        const speed = target >= d[i] ? 0.48 : 0.22;
-        d[i] += (target - d[i]) * speed;
-        if (d[i] < 0.008) d[i] = 0;
+    let prevTs = performance.now();
+    const minH = 4;
+    const maxH = 22;
+    const frame = (now: number) => {
+      const dt = Math.min(0.05, (now - prevTs) / 1000);
+      prevTs = now;
+      const stale = now - lastMeterTsRef.current > 150;
+      const rawTarget = stale ? 0 : targetLevelRef.current;
+
+      // Soft envelope tracking so speech rises responsively and fades gracefully
+      const cur = smoothLevelRef.current;
+      const lvl = cur + (rawTarget - cur) * (rawTarget >= cur ? 0.36 : 0.14);
+      smoothLevelRef.current = lvl;
+
+      // Phase glides smoothly — slower calm breath during silence, livelier dance while speaking
+      phaseRef.current += dt * (2.6 + lvl * 9.5);
+      const ph = phaseRef.current;
+      const bars = barValsRef.current;
+
+      for (let i = 0; i < BAR_WEIGHTS.length; i++) {
+        const w = BAR_WEIGHTS[i];
+        // Fluid dual-sine organic dance like the classic wave, scaled cleanly by real voice energy
+        const dance =
+          0.62 +
+          0.26 * Math.sin(ph + i * 1.15) +
+          0.12 * Math.sin(ph * 1.55 - i * 0.85);
+        const idleBreath = 0.055 * (0.5 + 0.5 * Math.sin(ph * 0.75 + i * 0.9));
+        const targetNorm = Math.min(1, idleBreath + lvl * w * dance * 1.18);
+
+        bars[i] += (targetNorm - bars[i]) * (targetNorm >= bars[i] ? 0.38 : 0.18);
         const el = barRefs.current[i];
         if (el) {
-          const scale = minScale + (1 - minScale) * Math.min(1, d[i]);
+          const scale = (minH + (maxH - minH) * Math.min(1, bars[i])) / maxH;
           el.style.transform = `scaleY(${scale.toFixed(3)})`;
-          el.style.opacity = (0.48 + 0.52 * Math.min(1, d[i] * 1.4)).toFixed(2);
+          el.style.opacity = (0.56 + 0.44 * Math.min(1, lvl * 1.35 + 0.1)).toFixed(2);
         }
       }
       raf = requestAnimationFrame(frame);
@@ -132,7 +135,7 @@ export function Pill() {
           <>
             <span className="rec-dot" />
             <div className="bars">
-              {BAR_META.map((_, i) => (
+              {BAR_WEIGHTS.map((_, i) => (
                 <span
                   key={i}
                   ref={(el) => {

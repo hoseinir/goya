@@ -339,36 +339,37 @@ fn push_frames(sh: &Shared, frames: impl Iterator<Item = f32>) {
     drop(b);
     if n > 0 {
         let rms = (sum / n as f32).sqrt();
-        // Adaptive ambient noise floor so silence settles cleanly to 0 and real speech pops crisply.
+        // Gentle adaptive noise floor so quiet room stays calm while even soft speech responds sensitively
         let mut floor = f32::from_bits(sh.noise_floor.load(Ordering::Relaxed));
         if !floor.is_finite() || floor <= 0.0 {
-            floor = 0.0025;
+            floor = 0.0018;
         }
         if rms < floor {
-            floor = (floor * 0.85 + rms * 0.15).max(0.0004);
-        } else if rms < floor * 2.4 {
-            floor = (floor * 0.996 + rms * 0.004).min(0.014);
+            floor = (floor * 0.85 + rms * 0.15).max(0.0003);
+        } else if rms < floor * 2.2 {
+            floor = (floor * 0.997 + rms * 0.003).min(0.009);
         }
         sh.noise_floor.store(floor.to_bits(), Ordering::Relaxed);
 
-        let gate = (floor * 1.55).max(0.0018);
+        let gate = (floor * 1.22).max(0.0009);
         let raw_lvl = if rms <= gate {
             0.0
         } else {
             let excess = rms - gate;
-            // Map speech dynamic range roughly -52..-12 dB above noise floor into 0..1
+            // High-sensitivity speech curve: -58..-18 dB above floor -> 0..1 with soft perceptual boost
             let db = 20.0 * excess.max(1e-6).log10();
-            ((db + 52.0) / 40.0).clamp(0.0, 1.0)
+            let norm = ((db + 58.0) / 40.0).clamp(0.0, 1.0);
+            norm.powf(0.68)
         };
 
         let prev = f32::from_bits(sh.level.load(Ordering::Relaxed));
         let prev = if prev.is_finite() { prev } else { 0.0 };
         let smoothed = if raw_lvl >= prev {
-            prev * 0.22 + raw_lvl * 0.78
+            prev * 0.30 + raw_lvl * 0.70
         } else {
-            prev * 0.62 + raw_lvl * 0.38
+            prev * 0.74 + raw_lvl * 0.26
         };
-        let out = if smoothed < 0.015 { 0.0 } else { smoothed };
+        let out = if smoothed < 0.01 { 0.0 } else { smoothed };
         sh.level.store(out.to_bits(), Ordering::Relaxed);
     }
 }

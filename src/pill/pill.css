@@ -142,7 +142,7 @@ body,
 .bars {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 3.5px;
   height: 22px;
   direction: ltr;
 }
@@ -154,7 +154,7 @@ body,
   background: var(--pill-bar);
   transform: scaleY(0.18);
   transform-origin: center;
-  opacity: 0.48;
+  opacity: 0.6;
   will-change: transform, opacity;
 }
 
