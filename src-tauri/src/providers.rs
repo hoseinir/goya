@@ -104,6 +104,16 @@ fn api_error(provider: &str, status: reqwest::StatusCode, body: &str) -> Provide
     if status.as_u16() == 402 || low.contains("insufficient_quota") || low.contains("insufficient credits") {
         return ProviderError::Api(format!("{provider}: اعتبار حساب تمام شده — {msg}"));
     }
+    if low.contains("zdr") || low.contains("guardrail restrictions") {
+        return ProviderError::Api(
+            "OpenRouter: این مدل به‌دلیل فعال بودن ZDR در تنظیمات حریم خصوصی OpenRouter مسدود است (openrouter.ai/settings/privacy)".into(),
+        );
+    }
+    if status.as_u16() == 404 && (low.contains("no longer available") || low.contains("no provider serves")) {
+        return ProviderError::Api(
+            "OpenRouter: این مدل دیگر در دسترس نیست — از تنظیمات مدل جدیدتری انتخاب کنید".into(),
+        );
+    }
     if status.as_u16() == 429 || status.is_server_error() {
         return ProviderError::Transient(format!("{provider} ({status}): {msg}"));
     }
@@ -201,14 +211,19 @@ fn openrouter_headers(rb: reqwest::RequestBuilder, key: &str) -> reqwest::Reques
 async fn openrouter_stt(net: &Net, s: &Settings, model: &str, audio: &Audio) -> Result<Transcript, ProviderError> {
     let key = secrets::get("openrouter").ok_or(ProviderError::NoKey("OpenRouter".into()))?;
     let prompt = build_prompt(s);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&audio.flac);
-    let body = json!({
+    // WAV is universally supported by all OpenRouter STT endpoints (Gemini, ElevenLabs, Whisper, Voxtral, OpenAI)
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&audio.wav);
+    let mut body = json!({
         "model": model,
-        "input_audio": { "data": b64, "format": "flac" },
-        "language": s.language,
-        "prompt": prompt,
+        "input_audio": { "data": b64, "format": "wav" },
         "temperature": 0,
     });
+    if !s.language.is_empty() && s.language != "auto" {
+        body["language"] = json!(s.language);
+    }
+    if !prompt.is_empty() {
+        body["prompt"] = json!(prompt);
+    }
     let t = Instant::now();
     let resp = net
         .send(s, timeout_for(audio.secs), |c| {
@@ -220,6 +235,9 @@ async fn openrouter_stt(net: &Net, s: &Settings, model: &str, audio: &Audio) -> 
         return Err(api_error("OpenRouter", resp.status, &text_body));
     }
     let v: Value = serde_json::from_str(&text_body).map_err(|e| ProviderError::Api(e.to_string()))?;
+    if v["error"]["message"].as_str().is_some() {
+        return Err(api_error("OpenRouter", reqwest::StatusCode::BAD_REQUEST, &text_body));
+    }
     let text = v["text"].as_str().unwrap_or_default().to_string();
     let cost = v["usage"]["cost"].as_f64();
     Ok(Transcript {
@@ -253,8 +271,15 @@ Rules:\n\
 
 async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Audio) -> Result<Transcript, ProviderError> {
     let key = secrets::get("openrouter").ok_or(ProviderError::NoKey("OpenRouter".into()))?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&audio.flac);
-    let make_body = |with_reasoning: bool| {
+    // OpenAI chat audio models (gpt-audio, gpt-audio-mini) only accept wav/mp3 and reject flac.
+    let prefer_wav = model.starts_with("openai/");
+    let make_body = |with_reasoning: bool, use_wav: bool| {
+        let (raw, fmt) = if use_wav {
+            (&audio.wav, "wav")
+        } else {
+            (&audio.flac, "flac")
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
         let mut body = json!({
             "model": model,
             "temperature": 0,
@@ -264,7 +289,7 @@ async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Aud
                 { "role": "system", "content": chat_transcribe_instructions(s) },
                 { "role": "user", "content": [
                     { "type": "text", "text": "Transcribe the complete audio verbatim from start to end." },
-                    { "type": "input_audio", "input_audio": { "data": b64, "format": "flac" } }
+                    { "type": "input_audio", "input_audio": { "data": b64, "format": fmt } }
                 ]}
             ]
         });
@@ -275,22 +300,35 @@ async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Aud
     };
 
     let t = Instant::now();
-    let mut body = make_body(true);
+    let mut use_wav = prefer_wav;
+    let mut with_reasoning = true;
+    let mut body = make_body(with_reasoning, use_wav);
     let mut resp = net
         .send(s, timeout_for(audio.secs), |c| {
             openrouter_headers(c.post(format!("{OPENROUTER_BASE}/chat/completions")), &key).json(&body)
         })
         .await?;
     let mut text_body = resp.text();
-    // Some models reject `reasoning.enabled = false` with 400; transparently retry without it.
-    if resp.status.as_u16() == 400 && text_body.to_lowercase().contains("reason") {
-        body = make_body(false);
-        resp = net
-            .send(s, timeout_for(audio.secs), |c| {
-                openrouter_headers(c.post(format!("{OPENROUTER_BASE}/chat/completions")), &key).json(&body)
-            })
-            .await?;
-        text_body = resp.text();
+    // Some models reject `reasoning.enabled = false` or `flac` format with 400; transparently retry.
+    if resp.status.as_u16() == 400 {
+        let low = text_body.to_lowercase();
+        let retry_reason = with_reasoning && low.contains("reason");
+        let retry_wav = !use_wav && (low.contains("flac") || low.contains("format") || low.contains("audio"));
+        if retry_reason || retry_wav {
+            if retry_reason {
+                with_reasoning = false;
+            }
+            if retry_wav {
+                use_wav = true;
+            }
+            body = make_body(with_reasoning, use_wav);
+            resp = net
+                .send(s, timeout_for(audio.secs), |c| {
+                    openrouter_headers(c.post(format!("{OPENROUTER_BASE}/chat/completions")), &key).json(&body)
+                })
+                .await?;
+            text_body = resp.text();
+        }
     }
     if !resp.status.is_success() {
         return Err(api_error("OpenRouter", resp.status, &text_body));
@@ -301,9 +339,21 @@ async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Aud
         if code == 429 || code >= 500 || err.to_lowercase().contains("provider returned error") {
             return Err(ProviderError::Transient(format!("OpenRouter: {err}")));
         }
-        return Err(ProviderError::Api(format!("OpenRouter: {err}")));
+        return Err(api_error("OpenRouter", reqwest::StatusCode::BAD_REQUEST, &text_body));
     }
-    let text = v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string();
+    let msg_content = &v["choices"][0]["message"]["content"];
+    let text = if let Some(s) = msg_content.as_str() {
+        s.trim().to_string()
+    } else if let Some(arr) = msg_content.as_array() {
+        arr.iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("")
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
     Ok(Transcript {
         text,
         request_ms: t.elapsed().as_millis() as u64,
@@ -370,54 +420,100 @@ pub struct ModelInfo {
 }
 
 pub fn default_openai_models() -> Vec<ModelInfo> {
-    ["gpt-4o-mini-transcribe", "gpt-4o-transcribe", "gpt-transcribe", "whisper-1"]
-        .iter()
-        .map(|m| ModelInfo {
-            id: m.to_string(),
-            name: m.to_string(),
-            kind: "transcription".into(),
-            price: openai_price_per_min(m).map(|p| format!("${p}/دقیقه")),
-        })
-        .collect()
+    [
+        ("gpt-transcribe", "GPT Transcribe (جدیدترین و دقیق)"),
+        ("gpt-4o-transcribe", "GPT-4o Transcribe (دقت بالا)"),
+        ("gpt-4o-mini-transcribe", "GPT-4o Mini Transcribe (سریع و ارزان)"),
+        ("whisper-1", "Whisper 1 (کلاسیک)"),
+    ]
+    .iter()
+    .map(|(id, name)| ModelInfo {
+        id: (*id).to_string(),
+        name: (*name).to_string(),
+        kind: "transcription".into(),
+        price: openai_price_per_min(id).map(|p| format!("${p}/min")),
+    })
+    .collect()
+}
+
+/// Curated, verified, ordered OpenRouter models optimized for Persian + English voice typing.
+/// Ordered from best overall quality -> best value/speed -> top dedicated STT -> Whisper/GPT.
+pub fn curated_openrouter_models() -> Vec<ModelInfo> {
+    [
+        ("google/gemini-3.8-flash", "Gemini 3.8 Flash", "chat", Some("$0.82/M")),
+        ("google/gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "chat", Some("$0.30/M")),
+        ("google/gemini-3.7-flash", "Gemini 3.7 Flash", "chat", Some("$0.75/M")),
+        ("google/gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "chat", Some("$0.50/M")),
+        ("google/gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite", "chat", Some("$0.30/M")),
+        ("google/gemini-3.5-transcribe", "Gemini 3.5 Transcribe", "transcription", Some("STT")),
+        ("elevenlabs/scribe-v2", "ElevenLabs Scribe v2", "transcription", Some("STT")),
+        ("openai/whisper-large-v3-turbo", "OpenAI Whisper v3 Turbo", "transcription", Some("فوق‌العاده ارزان")),
+        ("openai/whisper-large-v3", "OpenAI Whisper v3", "transcription", Some("ارزان")),
+        ("mistralai/voxtral-mini-transcribe-3-0", "Mistral Voxtral Mini 3", "transcription", Some("STT")),
+        ("qwen/qwen3.8-omni-flash", "Qwen 3.8 Omni Flash", "chat", Some("$0.15/M")),
+        ("openai/gpt-4o-mini-transcribe", "OpenAI GPT-4o Mini Transcribe", "transcription", Some("ZDR off")),
+        ("openai/gpt-4o-transcribe", "OpenAI GPT-4o Transcribe", "transcription", Some("ZDR off")),
+        ("openai/gpt-audio-mini", "OpenAI GPT Audio Mini", "chat", Some("ZDR off")),
+    ]
+    .iter()
+    .map(|(id, name, kind, price)| ModelInfo {
+        id: (*id).to_string(),
+        name: (*name).to_string(),
+        kind: (*kind).to_string(),
+        price: price.map(String::from),
+    })
+    .collect()
 }
 
 pub async fn list_models(net: &Net, s: &Settings, provider: &str) -> Result<Vec<ModelInfo>, ProviderError> {
     match provider {
         "openai" => {
+            // Return only clean, verified OpenAI transcription models (skip dated snapshots / diarize / realtime)
             let mut out = default_openai_models();
             if let Some(key) = secrets::get("openai") {
-                let resp = net
+                if let Ok(resp) = net
                     .send(s, Duration::from_secs(10), |c| c.get(format!("{OPENAI_BASE}/models")).bearer_auth(&key))
-                    .await?;
-                if resp.status.is_success() {
-                    let v: Value = serde_json::from_str(&resp.text()).unwrap_or_default();
-                    for m in v["data"].as_array().cloned().unwrap_or_default() {
-                        let id = m["id"].as_str().unwrap_or_default().to_string();
-                        let ok = (id.contains("transcribe") || id.contains("whisper"))
-                            && !id.contains("realtime")
-                            && !id.contains("live")
-                            && !id.contains("diarize");
-                        if ok && !out.iter().any(|x| x.id == id) {
-                            out.push(ModelInfo { id: id.clone(), name: id, kind: "transcription".into(), price: None });
+                    .await
+                {
+                    if resp.status.is_success() {
+                        let v: Value = serde_json::from_str(&resp.text()).unwrap_or_default();
+                        let live: std::collections::HashSet<String> = v["data"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|m| m["id"].as_str().map(String::from))
+                            .collect();
+                        if !live.is_empty() {
+                            out.retain(|m| live.contains(&m.id));
                         }
                     }
                 }
             }
+            if out.is_empty() {
+                out = default_openai_models();
+            }
             Ok(out)
         }
         "openrouter" => {
-            let mut out = Vec::new();
+            let mut live_prices: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+            let mut live_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut newer_gemini_flash: Vec<ModelInfo> = Vec::new();
+
             for (q, kind) in [("output_modalities=transcription", "transcription"), ("input_modalities=audio", "chat")] {
-                let resp = net
+                let Ok(resp) = net
                     .send(s, Duration::from_secs(12), |c| c.get(format!("{OPENROUTER_BASE}/models?{q}")))
-                    .await?;
+                    .await
+                else {
+                    continue;
+                };
                 if !resp.status.is_success() {
                     continue;
                 }
                 let v: Value = serde_json::from_str(&resp.text()).unwrap_or_default();
                 for m in v["data"].as_array().cloned().unwrap_or_default() {
                     let id = m["id"].as_str().unwrap_or_default().to_string();
-                    if id.contains(":batch") || id.contains("-tts") {
+                    if id.is_empty() || id.contains(":batch") || id.contains("-tts") || id.starts_with('~') {
                         continue;
                     }
                     if kind == "chat" {
@@ -427,23 +523,54 @@ pub async fn list_models(net: &Net, s: &Settings, provider: &str) -> Result<Vec<
                             continue;
                         }
                     }
-                    if out.iter().any(|x: &ModelInfo| x.id == id) {
-                        continue;
-                    }
                     let p = &m["pricing"];
                     let price = p["audio"]
                         .as_str()
                         .or(p["prompt"].as_str())
                         .and_then(|x| x.parse::<f64>().ok())
                         .filter(|x| *x > 0.0)
-                        .map(|x| format!("${:.2}/M توکن", x * 1e6));
-                    out.push(ModelInfo {
-                        id,
-                        name: m["name"].as_str().unwrap_or_default().to_string(),
-                        kind: kind.into(),
-                        price,
-                    });
+                        .map(|x| format!("${:.2}/M", x * 1e6));
+                    live_ids.insert(id.clone());
+                    live_prices.insert(id.clone(), price.clone());
+
+                    // Auto-surface any brand-new future Google Gemini Flash audio model (non-preview/batch)
+                    if kind == "chat"
+                        && id.starts_with("google/gemini-")
+                        && id.contains("-flash")
+                        && !id.contains("preview")
+                        && !curated_openrouter_models().iter().any(|c| c.id == id)
+                    {
+                        newer_gemini_flash.push(ModelInfo {
+                            id: id.clone(),
+                            name: m["name"].as_str().unwrap_or(&id).replace("Google: ", ""),
+                            kind: "chat".into(),
+                            price,
+                        });
+                    }
                 }
+            }
+
+            let mut out: Vec<ModelInfo> = Vec::new();
+            // Add any brand-new future Gemini Flash releases right at the top
+            for m in newer_gemini_flash {
+                if !out.iter().any(|x| x.id == m.id) {
+                    out.push(m);
+                }
+            }
+            for mut m in curated_openrouter_models() {
+                // If we successfully queried OpenRouter, drop any model that OpenRouter has retired
+                if !live_ids.is_empty() && !live_ids.contains(&m.id) {
+                    continue;
+                }
+                if let Some(Some(p)) = live_prices.get(&m.id) {
+                    if m.kind == "chat" && !m.id.starts_with("openai/gpt-audio") {
+                        m.price = Some(p.clone());
+                    }
+                }
+                out.push(m);
+            }
+            if out.is_empty() {
+                out = curated_openrouter_models();
             }
             Ok(out)
         }

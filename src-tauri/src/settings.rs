@@ -66,8 +66,8 @@ impl Default for Settings {
             shortcut: vec!["AltGr".into()],
             mode: "ptt".into(),
             provider: def_prov,
-            openai_model: "gpt-4o-mini-transcribe".into(),
-            openrouter_model: "google/gemini-2.5-flash".into(),
+            openai_model: "gpt-transcribe".into(),
+            openrouter_model: "google/gemini-3.8-flash".into(),
             openrouter_kind: "chat".into(),
             language: "fa".into(),
             vocabulary: "ChatGPT, Claude, Cursor, CapCut, بلو وایب".into(),
@@ -103,14 +103,26 @@ impl SettingsStore {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // Migrate retired OpenRouter models (e.g. google/gemini-2.5-flash was removed by OpenRouter)
+        let mut migrated = false;
+        if inner.openrouter_model == "google/gemini-2.5-flash" {
+            inner.openrouter_model = "google/gemini-3.8-flash".into();
+            inner.openrouter_kind = "chat".into();
+            migrated = true;
+        }
         // If API keys are admin-locked and saved provider has no embedded key, switch to configured provider.
         if crate::secrets::is_locked()
             && inner.provider != "local"
             && !crate::secrets::is_configured(&inner.provider)
         {
             inner.provider = crate::secrets::default_provider().into();
+            migrated = true;
         }
-        Self { path, inner: RwLock::new(inner) }
+        let store = Self { path, inner: RwLock::new(inner.clone()) };
+        if migrated {
+            let _ = store.set(inner);
+        }
+        store
     }
 
     pub fn get(&self) -> Settings {

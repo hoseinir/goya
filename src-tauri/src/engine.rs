@@ -205,12 +205,12 @@ impl Engine {
             providers::warm_up(&net, &s_warm).await;
         });
 
-        // Emit live audio meter at ~25 fps while recording
+        // Emit live audio meter at ~40 fps while recording for crisp voice-synced waveform
         let eng = self.clone();
         std::thread::spawn(move || {
             while *eng.phase.lock() == Phase::Recording {
                 overlay::emit_meter(&eng.app, eng.recorder.level(), eng.recorder.elapsed_secs());
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(25));
             }
         });
     }

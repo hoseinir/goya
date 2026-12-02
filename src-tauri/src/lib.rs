@@ -81,6 +81,10 @@ fn save_settings(app: AppHandle, st: State<AppState>, settings: Settings) -> Res
         if let Err(e) = res {
             log::warn!("autostart toggle failed: {e}");
         }
+        #[cfg(target_os = "macos")]
+        if settings.autostart {
+            heal_macos_launch_agent();
+        }
     }
 
     Ok(())
@@ -364,6 +368,65 @@ fn request_mic_permission(app: AppHandle, st: State<AppState>) -> Result<String,
     }
 }
 
+#[cfg(target_os = "macos")]
+fn heal_macos_launch_agent() {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let plist = std::path::PathBuf::from(home).join("Library/LaunchAgents/Goya.plist");
+    if !plist.exists() {
+        return;
+    }
+    // Prefer /Applications/Goya.app if present, otherwise locate the current .app bundle
+    let app_bundle = if std::path::Path::new("/Applications/Goya.app").exists() {
+        "/Applications/Goya.app".to_string()
+    } else if let Ok(exe) = std::env::current_exe() {
+        // .../Goya.app/Contents/MacOS/goya -> .../Goya.app
+        exe.parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "/Applications/Goya.app".into())
+    } else {
+        "/Applications/Goya.app".into()
+    };
+
+    // Launching via `/usr/bin/open -g -a <bundle>` with AssociatedBundleIdentifiers guarantees
+    // macOS launches the installed /Applications/Goya.app through LaunchServices with stable TCC permissions.
+    let desired = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>Goya</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.goya.app</string>
+  </array>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/open</string>
+    <string>-g</string>
+    <string>-a</string>
+    <string>{app_bundle}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#
+    );
+    if std::fs::read_to_string(&plist).ok().as_deref() != Some(&desired) {
+        if let Err(e) = std::fs::write(&plist, desired) {
+            log::warn!("failed to heal LaunchAgent plist: {e}");
+        } else {
+            log::info!("healed LaunchAgent plist to launch {app_bundle}");
+        }
+    }
+}
+
 struct FileLogger(parking_lot::Mutex<std::fs::File>);
 impl log::Log for FileLogger {
     fn enabled(&self, m: &log::Metadata) -> bool {
@@ -422,6 +485,8 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&data_dir);
             init_file_logger(&data_dir);
             log::info!("=== Goya started ===");
+            #[cfg(target_os = "macos")]
+            heal_macos_launch_agent();
 
             let settings_store = Arc::new(SettingsStore::load(data_dir.clone()));
             let history = Arc::new(History::load(data_dir.clone()));

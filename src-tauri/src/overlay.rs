@@ -118,14 +118,14 @@ pub fn position_bottom_center(app: &AppHandle) {
         let scale = m.scale_factor();
         let m_pos = m.position();
         let m_size = m.size();
-        let pill_w = 360.0;
-        let pill_h = 56.0;
+        let pill_w = 440.0;
+        let pill_h = 116.0;
         #[cfg(target_os = "windows")]
         {
             // Physical coordinates avoid mixed-DPI offsets on multi-monitor Windows setups.
             let pw = (pill_w * scale).round() as i32;
             let ph = (pill_h * scale).round() as i32;
-            let margin = (84.0 * scale).round() as i32;
+            let margin = (54.0 * scale).round() as i32;
             let x = m_pos.x + (m_size.width as i32 - pw) / 2;
             let y = m_pos.y + m_size.height as i32 - ph - margin;
             let _ = win.set_position(tauri::Position::Physical(PhysicalPosition::new(x, y)));
@@ -133,7 +133,7 @@ pub fn position_bottom_center(app: &AppHandle) {
         #[cfg(not(target_os = "windows"))]
         {
             let x = m_pos.x as f64 / scale + (m_size.width as f64 / scale - pill_w) / 2.0;
-            let y = m_pos.y as f64 / scale + (m_size.height as f64 / scale) - pill_h - 84.0;
+            let y = m_pos.y as f64 / scale + (m_size.height as f64 / scale) - pill_h - 54.0;
             let _ = win.set_position(tauri::Position::Logical(LogicalPosition::new(x, y)));
         }
     } else {

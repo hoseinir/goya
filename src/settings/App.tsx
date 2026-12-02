@@ -24,20 +24,38 @@ import { t, THEMES } from "../i18n";
 type Tab = "general" | "models" | "offline" | "compare" | "network" | "history";
 
 const DEFAULT_OPENAI: ModelInfo[] = [
-  { id: "gpt-4o-mini-transcribe", name: "gpt-4o-mini-transcribe", kind: "transcription", price: "$0.003/min" },
-  { id: "gpt-4o-transcribe", name: "gpt-4o-transcribe", kind: "transcription", price: "$0.006/min" },
-  { id: "gpt-transcribe", name: "gpt-transcribe", kind: "transcription", price: "$0.0045/min" },
-  { id: "whisper-1", name: "whisper-1", kind: "transcription", price: "$0.006/min" },
+  { id: "gpt-transcribe", name: "GPT Transcribe", kind: "transcription", price: "$0.0045/min" },
+  { id: "gpt-4o-transcribe", name: "GPT-4o Transcribe", kind: "transcription", price: "$0.006/min" },
+  { id: "gpt-4o-mini-transcribe", name: "GPT-4o Mini Transcribe", kind: "transcription", price: "$0.003/min" },
+  { id: "whisper-1", name: "Whisper 1", kind: "transcription", price: "$0.006/min" },
 ];
 
 const DEFAULT_OPENROUTER: ModelInfo[] = [
-  { id: "google/gemini-2.5-flash", name: "Gemini 2.5 Flash", kind: "chat", price: null },
-  { id: "google/gemini-3.8-flash", name: "Gemini 3.8 Flash", kind: "chat", price: null },
-  { id: "google/gemini-3.7-flash", name: "Gemini 3.7 Flash", kind: "chat", price: null },
-  { id: "google/gemini-3.5-flash-lite", name: "Gemini 3.5 Flash Lite", kind: "chat", price: null },
-  { id: "openai/gpt-audio-mini", name: "GPT Audio Mini", kind: "chat", price: null },
-  { id: "openai/whisper-large-v3", name: "Whisper Large v3", kind: "transcription", price: null },
-  { id: "openai/whisper-large-v3-turbo", name: "Whisper Large v3 Turbo", kind: "transcription", price: null },
+  { id: "google/gemini-3.8-flash", name: "Gemini 3.8 Flash ★", kind: "chat", price: "$0.82/M" },
+  { id: "google/gemini-3.5-flash-lite", name: "Gemini 3.5 Flash Lite (Fast & Cheap)", kind: "chat", price: "$0.30/M" },
+  { id: "google/gemini-3.7-flash", name: "Gemini 3.7 Flash", kind: "chat", price: "$0.75/M" },
+  { id: "google/gemini-3.1-flash-lite", name: "Gemini 3.1 Flash Lite", kind: "chat", price: "$0.50/M" },
+  { id: "google/gemini-2.5-flash-lite", name: "Gemini 2.5 Flash Lite", kind: "chat", price: "$0.30/M" },
+  { id: "google/gemini-3.5-transcribe", name: "Gemini 3.5 Transcribe", kind: "transcription", price: "STT" },
+  { id: "elevenlabs/scribe-v2", name: "ElevenLabs Scribe v2", kind: "transcription", price: "STT" },
+  { id: "openai/whisper-large-v3-turbo", name: "OpenAI Whisper v3 Turbo", kind: "transcription", price: "Ultra-Cheap" },
+  { id: "openai/whisper-large-v3", name: "OpenAI Whisper v3", kind: "transcription", price: "Cheap" },
+  { id: "mistralai/voxtral-mini-transcribe-3-0", name: "Mistral Voxtral Mini 3", kind: "transcription", price: "STT" },
+  { id: "qwen/qwen3.8-omni-flash", name: "Qwen 3.8 Omni Flash", kind: "chat", price: "$0.15/M" },
+  { id: "openai/gpt-4o-mini-transcribe", name: "OpenAI GPT-4o Mini Transcribe", kind: "transcription", price: "ZDR off" },
+  { id: "openai/gpt-4o-transcribe", name: "OpenAI GPT-4o Transcribe", kind: "transcription", price: "ZDR off" },
+  { id: "openai/gpt-audio-mini", name: "OpenAI GPT Audio Mini", kind: "chat", price: "ZDR off" },
+];
+
+const MAX_COMPARE_MODELS = 8;
+
+const TOP6_COMPARE_PRESET: CompareTarget[] = [
+  { provider: "openrouter", model: "google/gemini-3.8-flash", kind: "chat" },
+  { provider: "openrouter", model: "google/gemini-3.5-flash-lite", kind: "chat" },
+  { provider: "openrouter", model: "google/gemini-3.7-flash", kind: "chat" },
+  { provider: "openrouter", model: "google/gemini-3.5-transcribe", kind: "transcription" },
+  { provider: "openrouter", model: "elevenlabs/scribe-v2", kind: "transcription" },
+  { provider: "openrouter", model: "openai/whisper-large-v3-turbo", kind: "transcription" },
 ];
 
 function Switch({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {
@@ -178,9 +196,10 @@ export function App() {
   const [compareErr, setCompareErr] = useState("");
   const [compareResults, setCompareResults] = useState<CompareResult[]>([]);
   const [compareTargets, setCompareTargets] = useState<CompareTarget[]>([
-    { provider: "openrouter", model: "google/gemini-2.5-flash", kind: "chat" },
+    { provider: "openrouter", model: "google/gemini-3.8-flash", kind: "chat" },
     { provider: "openrouter", model: "google/gemini-3.5-flash-lite", kind: "chat" },
-    { provider: "openai", model: "gpt-4o-mini-transcribe", kind: "transcription" },
+    { provider: "openrouter", model: "elevenlabs/scribe-v2", kind: "transcription" },
+    { provider: "openrouter", model: "openai/whisper-large-v3-turbo", kind: "transcription" },
   ]);
 
   const refreshPerms = useCallback(async (platform?: string) => {
@@ -888,7 +907,7 @@ export function App() {
                         )}
                         {openrouterModels.map((m) => (
                           <option key={m.id} value={m.id}>
-                            {m.id} [{m.kind === "transcription" ? "STT" : "Audio"}]
+                            {m.name || m.id} {m.price ? `(${m.price})` : `[${m.kind === "transcription" ? "STT" : "Audio"}]`}
                           </option>
                         ))}
                       </select>
@@ -1258,15 +1277,19 @@ export function App() {
                           const next = [...compareTargets];
                           next[idx] =
                             p === "openai"
-                              ? { provider: "openai", model: "gpt-4o-mini-transcribe", kind: "transcription" }
+                              ? { provider: "openai", model: "gpt-transcribe", kind: "transcription" }
                               : p === "openrouter"
-                              ? { provider: "openrouter", model: "google/gemini-2.5-flash", kind: "chat" }
+                              ? { provider: "openrouter", model: "google/gemini-3.8-flash", kind: "chat" }
                               : { provider: "local", model: settings.local_model, kind: "transcription" };
                           setCompareTargets(next);
                         }}
                       >
-                        <option value="openai">OpenAI</option>
-                        <option value="openrouter">OpenRouter</option>
+                        <option value="openrouter" disabled={keysLocked && !keyPreviews.openrouter_configured}>
+                          OpenRouter
+                        </option>
+                        <option value="openai" disabled={keysLocked && !keyPreviews.openai_configured}>
+                          OpenAI
+                        </option>
                         <option value="local">{s.offlineOpt}</option>
                       </select>
 
@@ -1282,7 +1305,7 @@ export function App() {
                         >
                           {openaiModels.map((m) => (
                             <option key={m.id} value={m.id}>
-                              {m.id}
+                              {m.name || m.id} {m.price ? `(${m.price})` : ""}
                             </option>
                           ))}
                         </select>
@@ -1301,7 +1324,7 @@ export function App() {
                         >
                           {openrouterModels.map((m) => (
                             <option key={m.id} value={m.id}>
-                              {m.id}
+                              {m.name || m.id} {m.price ? `(${m.price})` : ""}
                             </option>
                           ))}
                         </select>
@@ -1324,8 +1347,51 @@ export function App() {
                           ))}
                         </select>
                       )}
+
+                      {compareTargets.length > 2 && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          title="Remove"
+                          onClick={() => setCompareTargets((prev) => prev.filter((_, i) => i !== idx))}
+                        >
+                          ×
+                        </button>
+                      )}
                     </div>
                   ))}
+
+                  <div className="flex-row" style={{ marginTop: 4, gap: 8, flexWrap: "wrap" }}>
+                    {compareTargets.length < MAX_COMPARE_MODELS && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          const used = new Set(compareTargets.map((x) => `${x.provider}:${x.model}`));
+                          const nextOr = openrouterModels.find((m) => !used.has(`openrouter:${m.id}`));
+                          const fallback: CompareTarget = nextOr
+                            ? { provider: "openrouter", model: nextOr.id, kind: nextOr.kind }
+                            : { provider: "openrouter", model: "google/gemini-3.8-flash", kind: "chat" };
+                          setCompareTargets((prev) => [...prev, fallback]);
+                        }}
+                      >
+                        {s.addModel} ({compareTargets.length}/{MAX_COMPARE_MODELS})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        const preset = [...TOP6_COMPARE_PRESET];
+                        if (!keysLocked && keyPreviews.openai) {
+                          preset.push({ provider: "openai", model: "gpt-transcribe", kind: "transcription" });
+                        }
+                        setCompareTargets(preset.slice(0, MAX_COMPARE_MODELS));
+                      }}
+                    >
+                      {s.top6Preset}
+                    </button>
+                  </div>
                 </div>
               </div>
 

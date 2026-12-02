@@ -8,8 +8,8 @@ Built with Tauri, Rust, and React.
 
 Grab the latest installer from the [Releases](../../releases/latest) page:
 
-- **Windows (x64):** `Goya_0.1.0_x64-setup.exe`
-- **macOS (Apple Silicon):** `Goya_0.1.0_aarch64.dmg`
+- **Windows (x64):** `Goya_0.2.0_x64-setup.exe`
+- **macOS (Apple Silicon):** `Goya_0.2.0_aarch64.dmg`
 
 ### First-run notes
 

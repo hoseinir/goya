@@ -65,8 +65,9 @@ npm run tauri build -- \
   --bundles nsis \
   --config src-tauri/tauri.windows.conf.json
 
+APP_VER=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
 EXE_BIN="$ROOT/src-tauri/target/x86_64-pc-windows-msvc/release/goya.exe"
-SETUP_EXE="$ROOT/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Goya_0.1.0_x64-setup.exe"
+SETUP_EXE="$ROOT/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Goya_${APP_VER}_x64-setup.exe"
 
 # Verify plaintext API keys do NOT appear in the compiled binary
 python3 - "$KEYS_JSON" "$EXE_BIN" <<'PY'
@@ -92,13 +93,8 @@ PY
 
 OUT_DIR="$ROOT/release"
 mkdir -p "$OUT_DIR"
-cp -f "$SETUP_EXE" "$OUT_DIR/Goya_0.1.0_x64-setup.exe"
+cp -f "$SETUP_EXE" "$OUT_DIR/Goya_${APP_VER}_x64-setup.exe"
 
 echo ""
 echo "✅ فایل نصبی نهایی ویندوز آماده انتشار است:"
-ls -lh "$OUT_DIR/Goya_0.1.0_x64-setup.exe"
-
-# Open Finder highlighting the ready-to-share installer (on macOS)
-if command -v open >/dev/null 2>&1; then
-  open -R "$OUT_DIR/Goya_0.1.0_x64-setup.exe" || true
-fi
+ls -lh "$OUT_DIR/Goya_${APP_VER}_x64-setup.exe"

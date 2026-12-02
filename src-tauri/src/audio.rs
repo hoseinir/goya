@@ -21,6 +21,7 @@ struct Buf {
 struct Shared {
     buf: Mutex<Buf>,
     level: AtomicU32,
+    noise_floor: AtomicU32,
     sample_rate: AtomicU32,
     open: AtomicBool,
     broken: AtomicBool,
@@ -64,6 +65,7 @@ impl Recorder {
                 preroll_cap: 0,
             }),
             level: AtomicU32::new(0),
+            noise_floor: AtomicU32::new(0.0025_f32.to_bits()),
             sample_rate: AtomicU32::new(48_000),
             open: AtomicBool::new(false),
             broken: AtomicBool::new(false),
@@ -337,10 +339,37 @@ fn push_frames(sh: &Shared, frames: impl Iterator<Item = f32>) {
     drop(b);
     if n > 0 {
         let rms = (sum / n as f32).sqrt();
-        // map roughly -65..0 dB to 0..1
-        let db = 20.0 * rms.max(1e-6).log10();
-        let lvl = ((db + 65.0) / 65.0).clamp(0.0, 1.0);
-        sh.level.store(lvl.to_bits(), Ordering::Relaxed);
+        // Adaptive ambient noise floor so silence settles cleanly to 0 and real speech pops crisply.
+        let mut floor = f32::from_bits(sh.noise_floor.load(Ordering::Relaxed));
+        if !floor.is_finite() || floor <= 0.0 {
+            floor = 0.0025;
+        }
+        if rms < floor {
+            floor = (floor * 0.85 + rms * 0.15).max(0.0004);
+        } else if rms < floor * 2.4 {
+            floor = (floor * 0.996 + rms * 0.004).min(0.014);
+        }
+        sh.noise_floor.store(floor.to_bits(), Ordering::Relaxed);
+
+        let gate = (floor * 1.55).max(0.0018);
+        let raw_lvl = if rms <= gate {
+            0.0
+        } else {
+            let excess = rms - gate;
+            // Map speech dynamic range roughly -52..-12 dB above noise floor into 0..1
+            let db = 20.0 * excess.max(1e-6).log10();
+            ((db + 52.0) / 40.0).clamp(0.0, 1.0)
+        };
+
+        let prev = f32::from_bits(sh.level.load(Ordering::Relaxed));
+        let prev = if prev.is_finite() { prev } else { 0.0 };
+        let smoothed = if raw_lvl >= prev {
+            prev * 0.22 + raw_lvl * 0.78
+        } else {
+            prev * 0.62 + raw_lvl * 0.38
+        };
+        let out = if smoothed < 0.015 { 0.0 } else { smoothed };
+        sh.level.store(out.to_bits(), Ordering::Relaxed);
     }
 }
 

@@ -115,6 +115,9 @@ fn is_geo_block(status: StatusCode, body: &str) -> bool {
         return b.contains("unsupported_country")
             || b.contains("country, region, or territory")
             || b.contains("not available in your")
+            || b.contains("access denied")
+            || b.contains("security policy")
+            || b.contains("cloudflare")
             || b.contains("<html");
     }
     false
