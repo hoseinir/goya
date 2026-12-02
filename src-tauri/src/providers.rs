@@ -128,7 +128,8 @@ fn timeout_for(secs: f32) -> Duration {
 /// is ~3 s for short clips and ~4 s for 37 s clips, so anything well past that is a stuck
 /// upstream/provider and a fresh request usually wins.
 fn hedge_after(secs: f32) -> Duration {
-    Duration::from_secs_f32((5.0 + secs * 0.12).min(12.0))
+    // ≈1.3× the healthy median (short ≈2.5 s, 37 s clip ≈4.5 s). A duplicate costs ~$0.0002.
+    Duration::from_secs_f32((3.2 + secs * 0.08).min(9.0))
 }
 
 async fn transcribe_once(
@@ -138,11 +139,12 @@ async fn transcribe_once(
     model: &str,
     kind: &str,
     audio: &Audio,
+    hedge: bool,
 ) -> Result<Transcript, ProviderError> {
     match provider {
         "openai" => openai_transcribe(net, s, model, audio).await,
         "openrouter" if kind == "transcription" => openrouter_stt(net, s, model, audio).await,
-        "openrouter" => openrouter_chat_audio(net, s, model, audio).await,
+        "openrouter" => openrouter_chat_audio(net, s, model, audio, hedge).await,
         other => Err(ProviderError::Api(format!("provider ناشناخته: {other}"))),
     }
 }
@@ -157,7 +159,7 @@ async fn transcribe_hedged(
     kind: &str,
     audio: &Audio,
 ) -> Result<Transcript, ProviderError> {
-    let first = transcribe_once(net, s, provider, model, kind, audio);
+    let first = transcribe_once(net, s, provider, model, kind, audio, false);
     tokio::pin!(first);
     tokio::select! {
         r = &mut first => return r,
@@ -167,7 +169,7 @@ async fn transcribe_hedged(
         "no answer from {provider}/{model} after {:.1}s — sending hedged backup request",
         hedge_after(audio.secs).as_secs_f32()
     );
-    let second = transcribe_once(net, s, provider, model, kind, audio);
+    let second = transcribe_once(net, s, provider, model, kind, audio, true);
     tokio::pin!(second);
     tokio::select! {
         r = &mut first => match r {
@@ -386,7 +388,25 @@ fn initial_reasoning(model: &str) -> Reasoning {
     }
 }
 
-async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Audio) -> Result<Transcript, ProviderError> {
+/// OpenRouter provider routing. The first request lets OpenRouter pick the lowest-latency
+/// endpoint. The hedged backup is pinned to a *different* upstream (Google AI Studio for Gemini),
+/// because a stall is usually provider-side: measured 2026-12-02, Vertex showed 54–83 % 30-min
+/// uptime and 3.3–8.3 s swings while AI Studio stayed at 100 %. Same model, uncorrelated failure.
+fn provider_routing(model: &str, hedge: bool) -> Value {
+    if hedge && model.starts_with("google/") {
+        json!({ "order": ["google-ai-studio", "google-vertex"], "allow_fallbacks": true })
+    } else {
+        json!({ "sort": "latency", "allow_fallbacks": true })
+    }
+}
+
+async fn openrouter_chat_audio(
+    net: &Net,
+    s: &Settings,
+    model: &str,
+    audio: &Audio,
+    hedge: bool,
+) -> Result<Transcript, ProviderError> {
     let key = secrets::get("openrouter").ok_or(ProviderError::NoKey("OpenRouter".into()))?;
     // OpenAI chat audio models (gpt-audio, gpt-audio-mini) only accept wav/mp3 and reject flac.
     let prefer_wav = model.starts_with("openai/");
@@ -401,7 +421,7 @@ async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Aud
             "model": model,
             "temperature": 0,
             "usage": { "include": true },
-            "provider": { "sort": "latency", "allow_fallbacks": true },
+            "provider": provider_routing(model, hedge),
             "messages": [
                 { "role": "system", "content": chat_transcribe_instructions(s) },
                 { "role": "user", "content": [
@@ -481,11 +501,12 @@ async fn openrouter_chat_audio(net: &Net, s: &Settings, model: &str, audio: &Aud
     } else {
         String::new()
     };
+    let upstream = v["provider"].as_str().unwrap_or_default();
     Ok(Transcript {
         text,
         request_ms: t.elapsed().as_millis() as u64,
         model_ms: None,
-        route: resp.route.label,
+        route: if upstream.is_empty() { resp.route.label } else { format!("{} → {upstream}", resp.route.label) },
         cost_usd: v["usage"]["cost"].as_f64(),
         provider: "openrouter".into(),
         model: model.into(),
