@@ -288,10 +288,14 @@ impl Engine {
                     trimmed.voiced_secs
                 );
                 if audio_secs >= 0.85 && peak < 0.0002 {
-                    let msg = if s.ui_lang == "en" {
-                        "Microphone is silent — check input device"
-                    } else {
-                        "میکروفون بی‌صداست — ورودی میکروفون را در تنظیمات چک کنید"
+                    // Windows delivers exact digital zeros when Settings › Privacy › Microphone
+                    // blocks desktop apps — the stream opens fine, so say where to fix it.
+                    let privacy_block = cfg!(target_os = "windows") && peak == 0.0;
+                    let msg = match (s.ui_lang == "en", privacy_block) {
+                        (true, true) => "Microphone blocked — Windows Settings › Privacy › Microphone › allow desktop apps",
+                        (false, true) => "میکروفون مسدود است — تنظیمات ویندوز › Privacy › Microphone › دسترسی برنامه‌های دسکتاپ را روشن کنید",
+                        (true, false) => "Microphone is silent — check input device",
+                        (false, false) => "میکروفون بی‌صداست — ورودی میکروفون را در تنظیمات چک کنید",
                     };
                     eng.fail_job(seq, msg, false);
                 } else {

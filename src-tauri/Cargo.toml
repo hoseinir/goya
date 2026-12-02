@@ -1,6 +1,6 @@
 [package]
 name = "goya"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [lib]
@@ -32,9 +32,10 @@ once_cell = "1"
 parking_lot = "0.12"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 arboard = "3"
-rdev = { git = "https://github.com/rustdesk-org/rdev" }
 chrono = { version = "0.4", features = ["serde"] }
-sha2 = "0.10"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+rdev = { git = "https://github.com/rustdesk-org/rdev" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", branch = "v2.1" }

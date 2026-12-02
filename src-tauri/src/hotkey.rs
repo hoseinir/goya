@@ -10,9 +10,9 @@
 //!     already spoken!) and stops on release.
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HotkeyEvent {
@@ -30,6 +30,10 @@ pub const MODIFIERS: &[&str] = &[
 ];
 
 const MOUSE_HOLD_MS: u64 = 220;
+/// A second "down" for a key that is still marked pressed is an auto-repeat only if it arrives
+/// soon after the previous one; otherwise its key-up was lost (Ctrl+Alt+Del, Win+L, UAC prompt,
+/// sleep) and it must count as a fresh press — or the shortcut would stop working until restart.
+const STALE_KEY: Duration = Duration::from_millis(1200);
 
 fn is_modifier(name: &str) -> bool {
     MODIFIERS.contains(&name)
@@ -50,6 +54,7 @@ struct HkState {
     combo: Vec<String>,
     mode: String,
     pressed: HashSet<String>,
+    last_seen: HashMap<String, Instant>,
     active: bool,
     capturing: bool,
     captured: Vec<String>,
@@ -177,6 +182,15 @@ fn handle(name: String, down: bool, mouse_pos: Option<(f64, f64)>) -> bool {
             send(&s, HotkeyEvent::Cancel);
             return true;
         }
+        let now = Instant::now();
+        let stale = s.pressed.contains(&name)
+            && s.last_seen.get(&name).is_none_or(|t| now.duration_since(*t) > STALE_KEY);
+        if stale {
+            s.pressed.remove(&name);
+        }
+        s.last_seen.insert(name.clone(), now);
+        // Drop modifiers whose key-up we never saw (they are never swallowed, so the OS state is exact).
+        s.pressed.retain(|k| k == &name || !is_modifier(k) || platform::still_down(k));
         let repeat = !s.pressed.insert(name.clone());
         let in_combo = s.combo.contains(&name);
         if repeat {
@@ -193,6 +207,7 @@ fn handle(name: String, down: bool, mouse_pos: Option<(f64, f64)>) -> bool {
         false
     } else {
         s.pressed.remove(&name);
+        s.last_seen.remove(&name);
         if s.active && s.combo.contains(&name) {
             s.active = false;
             let mask_menu = matches!(name.as_str(), "Alt" | "AltGr" | "MetaLeft" | "MetaRight");
@@ -287,6 +302,11 @@ mod platform {
         }
     }
 
+    /// macOS key-up events are reliable for modifiers (flagsChanged); keep the tracked state.
+    pub fn still_down(_name: &str) -> bool {
+        true
+    }
+
     pub fn replay_mouse_click(name: &str, pos: (f64, f64)) {
         let Some(num) = mouse_number(name) else { return };
         let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else { return };
@@ -378,13 +398,13 @@ mod platform {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
         MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT,
+        CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, SetTimer, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, WM_TIMER, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT,
         WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
         WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
@@ -606,6 +626,32 @@ mod platform {
         }
     }
 
+    /// Physical state of a key per Windows (used to drop modifiers whose key-up we missed).
+    pub fn still_down(name: &str) -> bool {
+        use std::collections::HashMap;
+        use std::sync::OnceLock;
+        static MAP: OnceLock<HashMap<String, i32>> = OnceLock::new();
+        let map = MAP.get_or_init(|| {
+            let mut m = HashMap::new();
+            // Walk high→low so side-specific VKs (0xA0..0xA5) win over generic ones (0x10..0x12).
+            for vk in (1u32..=0xFE).rev() {
+                for (scan, flags) in [(0u32, 0u32), (0x36, 0), (0, LLKHF_EXTENDED)] {
+                    if let Some(n) = vk_to_name(vk, scan, flags) {
+                        m.entry(n).or_insert(vk as i32);
+                    }
+                }
+            }
+            m.insert("Mouse3".into(), 0x04);
+            m.insert("Mouse4".into(), 0x05);
+            m.insert("Mouse5".into(), 0x06);
+            m
+        });
+        match map.get(name) {
+            Some(&vk) => unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 },
+            None => true,
+        }
+    }
+
     pub fn replay_mouse_click(name: &str, _pos: (f64, f64)) {
         let (down_flag, up_flag, data) = match name {
             "Mouse3" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0u32),
@@ -637,28 +683,58 @@ mod platform {
         }
     }
 
+    unsafe fn install() -> Result<(HHOOK, HHOOK), String> {
+        let hmod = GetModuleHandleW(std::ptr::null());
+        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hmod, 0);
+        if kb.is_null() {
+            return Err("SetWindowsHookExW(WH_KEYBOARD_LL) failed".into());
+        }
+        let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
+        if ms.is_null() {
+            UnhookWindowsHookEx(kb);
+            return Err("SetWindowsHookExW(WH_MOUSE_LL) failed".into());
+        }
+        Ok((kb, ms))
+    }
+
+    /// Windows silently removes a low-level hook that once exceeded LowLevelHooksTimeout
+    /// (system under load, resume from sleep) and never tells the app — the shortcut just dies.
+    /// Re-installing it periodically while idle makes that self-healing.
+    const REHOOK_MS: u32 = 3 * 60 * 1000;
+
+    fn idle() -> bool {
+        let s = super::STATE.lock();
+        !s.active && !s.busy && !s.capturing && s.pending_mouse.is_none()
+    }
+
     pub fn run() -> Result<(), String> {
         unsafe {
-            let hmod = GetModuleHandleW(std::ptr::null());
-            let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hmod, 0);
-            if kb_hook.is_null() {
-                return Err("SetWindowsHookExW(WH_KEYBOARD_LL) failed".into());
-            }
-            let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
-            if ms_hook.is_null() {
-                UnhookWindowsHookEx(kb_hook);
-                return Err("SetWindowsHookExW(WH_MOUSE_LL) failed".into());
-            }
-
+            let (mut kb_hook, mut ms_hook) = install()?;
             RUNNING.store(true, Ordering::SeqCst);
             log::info!("Windows native keyboard + mouse hooks running");
+            let timer = SetTimer(null_mut(), 0, REHOOK_MS, None);
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if msg.message == WM_TIMER && msg.hwnd.is_null() {
+                    if idle() {
+                        // Install the new hooks first so no key event is ever unobserved.
+                        if let Ok((kb, ms)) = install() {
+                            UnhookWindowsHookEx(kb_hook);
+                            UnhookWindowsHookEx(ms_hook);
+                            kb_hook = kb;
+                            ms_hook = ms;
+                        }
+                    }
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
 
+            if timer != 0 {
+                KillTimer(null_mut(), timer);
+            }
             UnhookWindowsHookEx(kb_hook);
             UnhookWindowsHookEx(ms_hook);
             RUNNING.store(false, Ordering::SeqCst);
@@ -683,6 +759,10 @@ mod platform {
             Button::Unknown(2) => Some("Mouse5".into()),
             _ => None,
         }
+    }
+
+    pub fn still_down(_name: &str) -> bool {
+        true
     }
 
     pub fn replay_mouse_click(name: &str, _pos: (f64, f64)) {
