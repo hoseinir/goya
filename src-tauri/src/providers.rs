@@ -381,8 +381,13 @@ pub async fn cleanup(net: &Net, s: &Settings, text: &str) -> Result<String, Prov
         _ => (OPENAI_BASE, "openai", "OpenAI"),
     };
     let key = secrets::get(key_name).ok_or(ProviderError::NoKey(label.into()))?;
+    let model = if key_name == "openrouter" && !s.cleanup_model.contains('/') {
+        "google/gemini-3.5-flash-lite"
+    } else {
+        s.cleanup_model.as_str()
+    };
     let body = json!({
-        "model": s.cleanup_model,
+        "model": model,
         "temperature": 0,
         "messages": [
             { "role": "system", "content": "You lightly clean up Persian dictation transcripts so they read like a real human typed them in chat. Only: (1) remove filler sounds like اِ، اوم، امم، ااا, (2) remove accidental immediate word repetitions, (3) keep punctuation very light and natural (avoid semicolons ؛, em-dashes —, guillemets «», and unnecessary commas/periods). NEVER use tanwin or diacritics (write مثلا، صرفا، واقعا — never مثلاً، صرفاً). Keep colloquial Persian wording and half-spaces (نیم‌فاصله) intact; do NOT formalize, rephrase, translate, reorder, or replace words. Keep English words in Latin script. Output only the cleaned text." },

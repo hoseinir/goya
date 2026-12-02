@@ -348,9 +348,10 @@ export function App() {
     };
   }, [refreshPerms, update]);
 
-  // Direct DOM keyboard capture fallback while capturing (guarantees any single key or combo can be selected even if OS hook doesn't swallow it)
+  // Direct DOM keyboard capture fallback while capturing (only when OS hook isn't active,
+  // avoiding races with Win32 WH_KEYBOARD_LL and Persian AltGr synthetic ControlLeft events)
   useEffect(() => {
-    if (!capturing) return;
+    if (!capturing || status.hotkey_running) return;
     const held: string[] = [];
     const onDown = (e: KeyboardEvent) => {
       e.preventDefault();
@@ -368,7 +369,11 @@ export function App() {
       e.preventDefault();
       e.stopPropagation();
       if (held.length === 0) return;
-      const combo = [...held].sort((a, b) => (MODIFIER_NAMES.has(a) ? 0 : 1) - (MODIFIER_NAMES.has(b) ? 0 : 1));
+      let filtered = [...held];
+      if (platformRef.current === "windows" && filtered.includes("AltGr")) {
+        filtered = filtered.filter((k) => k !== "ControlLeft");
+      }
+      const combo = filtered.sort((a, b) => (MODIFIER_NAMES.has(a) ? 0 : 1) - (MODIFIER_NAMES.has(b) ? 0 : 1));
       held.length = 0;
       setCapturing(false);
       invoke("cancel_shortcut_capture").catch(() => {});
@@ -380,7 +385,7 @@ export function App() {
       window.removeEventListener("keydown", onDown, true);
       window.removeEventListener("keyup", onUp, true);
     };
-  }, [capturing, update]);
+  }, [capturing, status.hotkey_running, update]);
 
   if (!settings) {
     return (
@@ -1103,12 +1108,20 @@ export function App() {
                     <div className="flex-row">
                       <select
                         value={settings.cleanup_provider}
-                        onChange={(e) =>
-                          update({ cleanup_provider: e.target.value as "openai" | "openrouter" })
-                        }
+                        onChange={(e) => {
+                          const p = e.target.value as "openai" | "openrouter";
+                          update({
+                            cleanup_provider: p,
+                            cleanup_model: p === "openrouter" ? "google/gemini-3.5-flash-lite" : "gpt-4.1-nano",
+                          });
+                        }}
                       >
-                        <option value="openai">OpenAI</option>
-                        <option value="openrouter">OpenRouter</option>
+                        <option value="openai" disabled={keysLocked && !keyPreviews.openai_configured}>
+                          OpenAI
+                        </option>
+                        <option value="openrouter" disabled={keysLocked && !keyPreviews.openrouter_configured}>
+                          OpenRouter
+                        </option>
                       </select>
                       <input
                         type="text"

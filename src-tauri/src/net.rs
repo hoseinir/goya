@@ -228,6 +228,10 @@ impl Net {
         if lg.as_deref() == Some(r.key.as_str()) {
             *lg = None;
         }
+        // Evict failed system/proxy client so turning a Windows/macOS VPN or system proxy ON/OFF mid-session takes effect immediately
+        if r.system || r.proxy.is_some() {
+            self.clients.lock().remove(&r.key);
+        }
     }
 
     /// Opens a pooled TLS connection to `url` ahead of time (called when recording starts),

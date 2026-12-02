@@ -62,6 +62,11 @@ impl Default for Settings {
     fn default() -> Self {
         let def_prov = crate::secrets::default_provider().to_string();
         let cleanup_prov = if def_prov == "openrouter" { "openrouter" } else { "openai" };
+        let cleanup_mod = if cleanup_prov == "openrouter" {
+            "google/gemini-3.5-flash-lite"
+        } else {
+            "gpt-4.1-nano"
+        };
         Self {
             shortcut: vec!["AltGr".into()],
             mode: "ptt".into(),
@@ -79,7 +84,7 @@ impl Default for Settings {
             mic_always_on: true,
             cleanup_enabled: false,
             cleanup_provider: cleanup_prov.into(),
-            cleanup_model: "gpt-4.1-nano".into(),
+            cleanup_model: cleanup_mod.into(),
             network: NetworkSettings::default(),
             fallback_offline: true,
             local_model: "large-v3-turbo".into(),
@@ -116,6 +121,13 @@ impl SettingsStore {
             && !crate::secrets::is_configured(&inner.provider)
         {
             inner.provider = crate::secrets::default_provider().into();
+            migrated = true;
+        }
+        if crate::secrets::is_locked() && !crate::secrets::is_configured(&inner.cleanup_provider) {
+            inner.cleanup_provider = crate::secrets::default_provider().into();
+            if inner.cleanup_provider == "openrouter" && !inner.cleanup_model.contains('/') {
+                inner.cleanup_model = "google/gemini-3.5-flash-lite".into();
+            }
             migrated = true;
         }
         let store = Self { path, inner: RwLock::new(inner.clone()) };

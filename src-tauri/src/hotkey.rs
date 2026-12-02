@@ -195,7 +195,16 @@ fn handle(name: String, down: bool, mouse_pos: Option<(f64, f64)>) -> bool {
         s.pressed.remove(&name);
         if s.active && s.combo.contains(&name) {
             s.active = false;
+            let mask_menu = matches!(name.as_str(), "Alt" | "AltGr" | "MetaLeft" | "MetaRight");
             send(&s, HotkeyEvent::Up);
+            #[cfg(target_os = "windows")]
+            if mask_menu {
+                drop(s);
+                platform::mask_alt_or_win_menu();
+                return false;
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = mask_menu;
             return !is_modifier(&name);
         }
         false
@@ -369,8 +378,9 @@ mod platform {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+        MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
@@ -522,8 +532,8 @@ mod platform {
                 return CallNextHookEx(null_mut(), code, wparam, lparam);
             }
             // On Persian / international Windows layouts, pressing Right Alt (AltGr) synthesizes
-            // a fake Left Control event with scanCode 0x21D. Ignore it so AltGr works as a clean single key.
-            if kb.vkCode == 0xA2 && (kb.scanCode & 0x200) != 0 {
+            // a fake Left Control event (scanCode 0x21D or extended flag). Real Left Control never has either.
+            if kb.vkCode == 0xA2 && ((kb.scanCode & 0x200) != 0 || (kb.flags & LLKHF_EXTENDED) != 0) {
                 return CallNextHookEx(null_mut(), code, wparam, lparam);
             }
             if let Some(name) = vk_to_name(kb.vkCode, kb.scanCode, kb.flags) {
@@ -568,6 +578,32 @@ mod platform {
             }
         }
         CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+
+    /// Prevents Windows from focusing the active window's Menu Bar (Alt/AltGr) or opening the
+    /// Start Menu (Win) when a solo modifier key is released after dictation (AutoHotkey #MenuMaskKey).
+    pub fn mask_alt_or_win_menu() {
+        const VK_MENU_MASK: u16 = 0xE8; // unassigned VK
+        let make = |up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_MENU_MASK,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: GOYA_MAGIC,
+                },
+            },
+        };
+        let inputs = [make(false), make(true)];
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
     }
 
     pub fn replay_mouse_click(name: &str, _pos: (f64, f64)) {

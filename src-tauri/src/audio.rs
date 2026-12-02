@@ -8,8 +8,16 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TARGET_RATE: u32 = 16_000;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 struct Buf {
     recording: bool,
@@ -26,6 +34,7 @@ struct Shared {
     open: AtomicBool,
     broken: AtomicBool,
     callbacks: AtomicU64,
+    last_callback_ms: AtomicU64,
     device_name: Mutex<Option<String>>,
 }
 
@@ -70,6 +79,7 @@ impl Recorder {
             open: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             callbacks: AtomicU64::new(0),
+            last_callback_ms: AtomicU64::new(0),
             device_name: Mutex::new(None),
         });
         let (tx, rx) = channel::<Ctl>();
@@ -85,9 +95,14 @@ impl Recorder {
                         Ctl::Open(dev, reply) => {
                             let target = dev.clone().or_else(default_device_name);
                             let current = sh.device_name.lock().clone();
+                            let last_cb = sh.last_callback_ms.load(Ordering::Relaxed);
+                            // On Windows WASAPI, sleep/wake or USB unplug can silently stop callbacks without firing err_fn.
+                            // Require a fresh callback within the last 1.5s to consider an existing stream healthy.
+                            let fresh = last_cb > 0 && now_ms().saturating_sub(last_cb) < 1500;
                             let healthy = sh.open.load(Ordering::SeqCst)
                                 && !sh.broken.load(Ordering::SeqCst)
-                                && sh.callbacks.load(Ordering::Relaxed) > 0;
+                                && sh.callbacks.load(Ordering::Relaxed) > 0
+                                && fresh;
                             if healthy && current.is_some() && current == target {
                                 let _ = reply.send(Ok(()));
                                 continue;
@@ -95,6 +110,9 @@ impl Recorder {
                             stream = None;
                             sh.open.store(false, Ordering::SeqCst);
                             sh.callbacks.store(0, Ordering::Relaxed);
+                            sh.last_callback_ms.store(0, Ordering::Relaxed);
+                            sh.level.store(0, Ordering::Relaxed);
+                            sh.noise_floor.store(0.0018_f32.to_bits(), Ordering::Relaxed);
                             match build_stream(&sh, dev.as_deref()) {
                                 Ok(s) => {
                                     stream = Some(s);
@@ -316,6 +334,7 @@ fn build_stream(sh: &Arc<Shared>, dev: Option<&str>) -> Result<cpal::Stream, Str
 
 fn push_frames(sh: &Shared, frames: impl Iterator<Item = f32>) {
     sh.callbacks.fetch_add(1, Ordering::Relaxed);
+    sh.last_callback_ms.store(now_ms(), Ordering::Relaxed);
     let mut b = sh.buf.lock();
     let mut sum = 0.0f32;
     let mut n = 0usize;

@@ -61,35 +61,37 @@ pub fn paste() -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub fn paste() -> Result<(), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        MAPVK_VK_TO_VSC, VK_CONTROL, VK_V,
     };
     const GOYA_MAGIC: usize = 0x474F_5941;
-    let make = |vk: u16, up: bool| INPUT {
+    let ctrl_scan = unsafe { MapVirtualKeyW(VK_CONTROL as u32, MAPVK_VK_TO_VSC) as u16 };
+    let v_scan = unsafe { MapVirtualKeyW(VK_V as u32, MAPVK_VK_TO_VSC) as u16 };
+    let make = |vk: u16, scan: u16, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
+                wScan: scan,
                 dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                 time: 0,
                 dwExtraInfo: GOYA_MAGIC,
             },
         },
     };
-    let inputs = [
-        make(VK_CONTROL, false),
-        make(VK_V, false),
-        make(VK_V, true),
-        make(VK_CONTROL, true),
+    let down = [
+        make(VK_CONTROL, ctrl_scan, false),
+        make(VK_V, v_scan, false),
     ];
-    let sent = unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        )
-    };
-    if sent != inputs.len() as u32 {
+    let up = [
+        make(VK_V, v_scan, true),
+        make(VK_CONTROL, ctrl_scan, true),
+    ];
+    let sz = std::mem::size_of::<INPUT>() as i32;
+    let sent1 = unsafe { SendInput(down.len() as u32, down.as_ptr(), sz) };
+    std::thread::sleep(std::time::Duration::from_millis(18));
+    let sent2 = unsafe { SendInput(up.len() as u32, up.as_ptr(), sz) };
+    if sent1 != down.len() as u32 || sent2 != up.len() as u32 {
         return Err("SendInput failed for Ctrl+V".into());
     }
     Ok(())
